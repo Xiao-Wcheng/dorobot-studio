@@ -323,6 +323,12 @@ pub struct RobotView {
     /// Embedders with their own transport can disable manual pose shortcuts.
     #[live(true)]
     keyboard_controls: bool,
+    /// Keep the floor reference grid visible even when `external_items` are present
+    /// (used by the lightweight 3D Scene Layout Editor).
+    #[live(false)]
+    keep_grid_with_external: bool,
+    #[rust(false)]
+    orbit_locked: bool,
     /// Tint inspected child links even when the joint origin is inside the mesh.
     #[live(false)]
     tint_selected_links: bool,
@@ -675,10 +681,92 @@ impl RobotView {
 
     pub fn view_distance(&self) -> f32 { self.camera.distance }
 
+    /// Lock or unlock pointer orbit/pan drags (used while dragging a 3D gizmo handle).
+    pub fn set_orbit_locked(&mut self, locked: bool) {
+        self.orbit_locked = locked;
+        if locked {
+            self.camera.orbit_last_abs = None;
+            self.pan_last_abs = None;
+            self.light_last_abs = None;
+        }
+    }
+
+    /// World-space camera eye position in Z-up coordinates.
+    pub fn camera_eye_z_up(&self) -> [f32; 3] {
+        let fwd = glam::Vec3::from_array(self.cam_fwd);
+        let right = glam::Vec3::from_array(self.cam_right);
+        let up = glam::Vec3::from_array(self.cam_up);
+        let target_y_up = glam::Vec3::new(
+            self.camera.desktop_target.x,
+            self.camera.desktop_target.y,
+            self.camera.desktop_target.z,
+        ) + right * self.pan_offset.x
+            - up * self.pan_offset.y;
+        let eye_y_up = target_y_up - fwd * self.camera.distance;
+        [eye_y_up.x, -eye_y_up.z, eye_y_up.y]
+    }
+
+    /// Override the ground grid height (world Y = URDF Z).
+    pub fn set_grid_y(&mut self, y: f32) {
+        self.grid_y = y;
+    }
+
+    /// Frame the orbit camera to comfortably fit an arbitrary Z-up world AABB.
+    pub fn focus_world_bounds(&mut self, cx: &mut Cx, bmin: [f32; 3], bmax: [f32; 3]) {
+        self.ensure_initialized(cx);
+        let min_v = glam::Vec3::from_array(bmin);
+        let max_v = glam::Vec3::from_array(bmax);
+        let center = (min_v + max_v) * 0.5;
+        let radius = ((max_v - min_v).length() * 0.5).max(0.18);
+        let aspect = (self.view_rect.size.x / self.view_rect.size.y.max(1.0)).clamp(0.65, 2.4) as f32;
+        let half_v = (self.camera.fov_y as f32 * 0.5).to_radians();
+        let half_min = half_v.min((half_v.tan() * aspect).atan());
+        let distance = ((radius * 1.45) / half_min.sin().max(0.25))
+            .max(radius * 3.85)
+            .clamp(1.20, 45.0);
+        self.camera.desktop_target = vec3(center.x, center.z.max(0.12), -center.y);
+        self.camera.distance = distance;
+        self.pan_offset = vec2(0.0, 0.0);
+        if self.keep_grid_with_external {
+            self.grid_y = -0.002;
+        }
+        self.area.redraw(cx);
+    }
+
     /// Orbit pivot in the same Z-up coordinates accepted by set_camera_target.
     pub fn camera_target(&self) -> [f32; 3] {
         let p = self.camera.desktop_target;
         [p.x, -p.z, p.y]
+    }
+
+    /// Cast a picking ray from screen coordinates into the viewer's Z-up world space.
+    /// Returns `(origin_z_up, dir_unit_z_up)` or `None` if `abs` is outside `view_rect`.
+    pub fn screen_ray_z_up(&self, abs: DVec2) -> Option<([f32; 3], [f32; 3])> {
+        let r = self.view_rect;
+        if r.size.x <= 1.0 || r.size.y <= 1.0 || !r.contains(abs) {
+            return None;
+        }
+        let ndc_x = (((abs.x - r.pos.x) / r.size.x) * 2.0 - 1.0) as f32;
+        let ndc_y = (1.0 - ((abs.y - r.pos.y) / r.size.y) * 2.0) as f32;
+        let fwd = glam::Vec3::from_array(self.cam_fwd);
+        let right = glam::Vec3::from_array(self.cam_right);
+        let up = glam::Vec3::from_array(self.cam_up);
+        let dir_y_up = (fwd + right * (ndc_x * self.cam_tan_x) + up * (ndc_y * self.cam_tan_y))
+            .normalize_or_zero();
+        if dir_y_up.length_squared() < 1e-6 {
+            return None;
+        }
+        let target_y_up = glam::Vec3::new(
+            self.camera.desktop_target.x,
+            self.camera.desktop_target.y,
+            self.camera.desktop_target.z,
+        ) + right * self.pan_offset.x
+            - up * self.pan_offset.y;
+        let eye_y_up = target_y_up - fwd * self.camera.distance;
+        // Convert Y-up viewer space back to Z-up URDF/scene space: (x, y_up, z_up_neg) -> (x, -z_up_neg, y_up).
+        let origin_z_up = [eye_y_up.x, -eye_y_up.z, eye_y_up.y];
+        let dir_z_up = [dir_y_up.x, -dir_y_up.z, dir_y_up.y];
+        Some((origin_z_up, dir_z_up))
     }
 
     pub fn set_animating(&mut self, cx: &mut Cx, on: bool) {
@@ -1557,6 +1645,7 @@ impl RobotView {
             self.draw_mesh.color = vec4(0.34, 0.33, 0.30, 1.0);
             self.draw_mesh.scale = vec3(1.0, 1.0, 1.0);
             self.draw_mesh.depth_clip = 0.0;
+            self.draw_mesh.overlay_bias = 0.0;
             self.draw_mesh.roughness = 0.95;
             self.draw_mesh.metallic = 0.0;
             let gid = terrain.geometry_id();
@@ -1564,20 +1653,26 @@ impl RobotView {
         }
         self.draw_mesh.roughness = self.material_roughness;
         self.draw_mesh.metallic = self.material_metallic;
+        self.draw_mesh.overlay_bias = 0.0;
 
-        // Externally-fed world (the mjvScene bridge): every item carries its
-        // own material; the robot material is restored afterwards.
+        // Externally-fed world (the mjvScene bridge): opaque scene props draw
+        // before the grid plane; Gizmo/triad overlays (0x5201..=0x5205) draw
+        // after the grid plane with clip-Z overlay bias so they stay crisp.
         if !self.external_items.is_empty() {
             for it in &self.external_items {
+                if (0x5201..=0x5205).contains(&it.mesh_key) {
+                    continue;
+                }
                 let Some((geometry, _, _)) = self.external_meshes.get(&it.mesh_key) else {
                     continue;
                 };
                 self.draw_mesh.transform = m4(world * glam::Mat4::from_cols_array(&it.transform));
-                self.draw_mesh.color = vec4(it.color[0], it.color[1], it.color[2], it.color[3]);
+                self.draw_mesh.color = vec4(it.color[0], it.color[1], it.color[2], 1.0);
                 self.draw_mesh.scale = vec3(it.scale[0], it.scale[1], it.scale[2]);
                 self.draw_mesh.roughness = it.roughness;
                 self.draw_mesh.metallic = it.metallic;
                 self.draw_mesh.depth_clip = 0.0;
+                self.draw_mesh.overlay_bias = 0.0;
                 let gid = geometry.geometry_id();
                 self.draw_mesh.draw(cx, gid);
             }
@@ -1675,7 +1770,7 @@ impl RobotView {
         self.draw_grid.depth_clip = 0.0;
         // An external scene brings its own ground; the viewer's grid floor
         // would z-fight it at y = 0.
-        if self.show_grid && self.external_items.is_empty() {
+        if self.show_grid && (self.external_items.is_empty() || self.keep_grid_with_external) {
             self.draw_grid.draw(cx, grid_geom);
             // Mirror floor: the robot reflected through the ground plane,
             // blended at the material reflectance — MuJoCo's reflectance look.
@@ -1708,6 +1803,29 @@ impl RobotView {
                     }
                 }
             }
+        }
+
+        if !self.external_items.is_empty() {
+            for it in &self.external_items {
+                if !(0x5201..=0x5205).contains(&it.mesh_key) {
+                    continue;
+                }
+                let Some((geometry, _, _)) = self.external_meshes.get(&it.mesh_key) else {
+                    continue;
+                };
+                self.draw_mesh.transform = m4(world * glam::Mat4::from_cols_array(&it.transform));
+                self.draw_mesh.color = vec4(it.color[0], it.color[1], it.color[2], 1.0);
+                self.draw_mesh.scale = vec3(it.scale[0], it.scale[1], it.scale[2]);
+                self.draw_mesh.roughness = it.roughness;
+                self.draw_mesh.metallic = it.metallic;
+                self.draw_mesh.depth_clip = 0.0;
+                self.draw_mesh.overlay_bias = 1.0;
+                let gid = geometry.geometry_id();
+                self.draw_mesh.draw(cx, gid);
+            }
+            self.draw_mesh.overlay_bias = 0.0;
+            self.draw_mesh.roughness = self.material_roughness;
+            self.draw_mesh.metallic = self.material_metallic;
         }
 
         if let Some(previous_world) = previous_world {
@@ -1916,6 +2034,26 @@ impl Widget for RobotView {
             cx.redraw_all();
         }
         let in_view = |abs: DVec2, rect: &Rect| rect.size.x <= 1.0 || rect.contains(abs);
+        if self.orbit_locked {
+            match event {
+                Event::MouseUp(_) => {
+                    self.pan_last_abs = None;
+                    self.light_last_abs = None;
+                    self.camera.orbit_last_abs = None;
+                }
+                Event::Scroll(fs) if fs.scroll.y.abs() > f64::EPSILON && self.view_rect.contains(fs.abs) => {
+                    const SCROLL_UNITS_PER_STEP: f64 = 32.0;
+                    let step = self.camera.wheel_zoom_step.clamp(0.001, 0.99);
+                    let factor = (1.0 - step).powf((-fs.scroll.y / SCROLL_UNITS_PER_STEP) as f32);
+                    let min = self.camera.distance_min.max(0.01);
+                    let max = self.camera.distance_max.max(min + 0.01);
+                    self.camera.distance = (self.camera.distance * factor).clamp(min, max);
+                    cx.redraw_all();
+                }
+                _ => {}
+            }
+            return;
+        }
         match event {
             // alt+drag moves the lamp — its own modifier, so plain drag keeps
             // orbiting and the joint keys keep working while the lamp is lit

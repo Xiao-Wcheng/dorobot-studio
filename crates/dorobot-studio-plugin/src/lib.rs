@@ -289,6 +289,65 @@ mod navigation_tests {
         assert_eq!(registry.selected(), Some("navigation_source"));
         assert_eq!(errors.lock().unwrap().len(), 1);
     }
+    #[test]
+    fn active_control_guard_and_stop_all_active_controls_cover_visible_and_hidden_panels() {
+        let stopped = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        struct GuardedPanel {
+            id: &'static str,
+            reason: Option<&'static str>,
+            stopped: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl PluginPanel for GuardedPanel {
+            fn root(&self) -> WidgetRef {
+                WidgetRef::default()
+            }
+            fn sync(&mut self, _: &mut Cx, _: &PanelContext<'_>) {}
+            fn handle_actions(&mut self, _: &mut Cx, _: &Actions, _: &mut dyn Backend) -> bool {
+                false
+            }
+            fn active_control_guard(&self, _: &PanelContext<'_>) -> Option<String> {
+                self.reason.map(str::to_string)
+            }
+            fn stop_active_control(&mut self, _: &mut Cx, _: &mut dyn Backend) {
+                self.stopped.lock().unwrap().push(self.id);
+            }
+        }
+        let mut registry = PluginRegistry::default();
+        registry.mounted.push(MountedPanel {
+            owner: "a",
+            descriptor: PanelDescriptor { id: "visible_p", title: "V", legacy_screen: None },
+            instance: Box::new(GuardedPanel {
+                id: "visible_p",
+                reason: Some("teleop running"),
+                stopped: stopped.clone(),
+            }),
+            visible: true,
+        });
+        registry.mounted.push(MountedPanel {
+            owner: "b",
+            descriptor: PanelDescriptor { id: "hidden_p", title: "H", legacy_screen: None },
+            instance: Box::new(GuardedPanel {
+                id: "hidden_p",
+                reason: Some("nano running"),
+                stopped: stopped.clone(),
+            }),
+            visible: false,
+        });
+        registry.selected = Some("visible_p".into());
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut backend = dorobot_studio_core::api::mock::MockBackend::new();
+        let ctx = PanelContext {
+            backend: &backend,
+            language: dorobot_studio_core::i18n::Language::Chinese,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        };
+        assert_eq!(registry.active_control_guard(&ctx).as_deref(), Some("teleop running"));
+        registry.stop_all_active_controls(&mut cx, &mut backend);
+        assert_eq!(*stopped.lock().unwrap(), vec!["visible_p", "hidden_p"]);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -373,6 +432,29 @@ pub trait PluginPanel {
     fn wants_frame(&self) -> bool {
         false
     }
+    /// If this panel currently owns an active robot control / teleop / motion / live capture
+    /// operation, return a concise localized reason explaining why leaving requires stopping first.
+    fn active_control_guard(&self, _context: &PanelContext<'_>) -> Option<String> {
+        None
+    }
+    /// Execute ordered teardown/stop of this panel's active robot control operation
+    /// (used by "Stop & Leave" confirmation).
+    fn stop_active_control(&mut self, _cx: &mut Cx, _backend: &mut dyn Backend) {}
+    /// Trigger emergency stop without prematurely disconnecting backends or clearing
+    /// stop-confirmation / observation channels. Defaults to `stop_active_control`.
+    fn emergency_stop_active_control(
+        &mut self,
+        cx: &mut Cx,
+        backend: &mut dyn Backend,
+        _reason: &str,
+    ) {
+        self.stop_active_control(cx, backend);
+    }
+    /// Return `true` when this panel currently has an open modal dialog that should
+    /// block host-level navigation shortcuts (while keeping F12 / Shift+Esc E-STOP active).
+    fn has_open_modal(&self, _cx: &Cx) -> bool {
+        false
+    }
 }
 
 /// Apply a panel's fresh view template without reconstructing its Rust state.
@@ -400,6 +482,7 @@ struct MountedPanel {
     visible: bool,
 }
 
+#[derive(Clone)]
 struct NavigationButton {
     widget: WidgetRef,
     id: LiveId,
@@ -650,6 +733,57 @@ impl PluginRegistry {
         Self::mount_navigation(cx, container, &self.toolbox_buttons)
     }
 
+    /// Mount primary plugins into `primary` and remaining debug/legacy plugins into `advanced`
+    /// while preserving identical `toolbox_<plugin_id>` widget IDs and selection dispatch.
+    pub fn mount_toolbox_split(
+        &mut self,
+        cx: &mut Cx,
+        primary: &WidgetRef,
+        advanced: &WidgetRef,
+        primary_ids: &[&str],
+    ) -> Result<(), String> {
+        let wanted: Vec<PluginDescriptor> = self
+            .plugins
+            .iter()
+            .filter(|plugin| plugin.factory.show_in_toolbox())
+            .map(|plugin| plugin.factory.descriptor())
+            .collect();
+        for descriptor in wanted {
+            if self
+                .toolbox_buttons
+                .iter()
+                .any(|b| b.owner == descriptor.id)
+            {
+                continue;
+            }
+            let widget = cx.with_vm(|vm| {
+                let value = Self::navigation_source(vm, false);
+                WidgetRef::script_from_value(vm, value)
+            });
+            widget.set_text(cx, descriptor.title);
+            self.toolbox_buttons.push(NavigationButton {
+                widget,
+                id: LiveId::from_str(&format!("toolbox_{}", descriptor.id)),
+                owner: descriptor.id,
+                panel: None,
+            });
+        }
+        let pri: Vec<NavigationButton> = self
+            .toolbox_buttons
+            .iter()
+            .filter(|b| primary_ids.contains(&b.owner))
+            .cloned()
+            .collect();
+        let adv: Vec<NavigationButton> = self
+            .toolbox_buttons
+            .iter()
+            .filter(|b| !primary_ids.contains(&b.owner))
+            .cloned()
+            .collect();
+        Self::mount_navigation(cx, primary, &pri)?;
+        Self::mount_navigation(cx, advanced, &adv)
+    }
+
     pub fn mount_tabs(&mut self, cx: &mut Cx, container: &WidgetRef) -> Result<(), String> {
         for plugin in self.descriptors() {
             for descriptor in plugin.panels {
@@ -781,6 +915,19 @@ impl PluginRegistry {
         }
     }
 
+    pub fn toolbox_widget_uid(&self, plugin_id: &str) -> Option<WidgetUid> {
+        self.toolbox_buttons
+            .iter()
+            .find(|b| b.owner == plugin_id)
+            .map(|b| b.widget.widget_uid())
+    }
+
+    pub fn set_toolbox_title(&self, cx: &mut Cx, plugin_id: &str, text: &str) {
+        if let Some(button) = self.toolbox_buttons.iter().find(|b| b.owner == plugin_id) {
+            button.widget.set_text(cx, text);
+        }
+    }
+
     /// Re-bake dynamic templates in the new style while retaining panel state.
     pub fn reapply(&mut self, cx: &mut Cx) {
         cx.with_vm(|vm| {
@@ -866,5 +1013,38 @@ impl PluginRegistry {
             changed = true;
         }
         changed
+    }
+    pub fn active_control_guard(&self, context: &PanelContext<'_>) -> Option<String> {
+        self.mounted.iter().find_map(|panel| {
+            let is_selected = self
+                .selected
+                .as_ref()
+                .is_none_or(|selected| selected == panel.descriptor.id);
+            (panel.visible && is_selected)
+                .then(|| panel.instance.active_control_guard(context))
+                .flatten()
+        })
+    }
+    pub fn stop_all_active_controls(&mut self, cx: &mut Cx, backend: &mut dyn Backend) {
+        for panel in &mut self.mounted {
+            panel.instance.stop_active_control(cx, backend);
+        }
+    }
+    pub fn emergency_stop_all_active_controls(
+        &mut self,
+        cx: &mut Cx,
+        backend: &mut dyn Backend,
+        reason: &str,
+    ) {
+        for panel in &mut self.mounted {
+            panel
+                .instance
+                .emergency_stop_active_control(cx, backend, reason);
+        }
+    }
+    pub fn has_open_modal(&self, cx: &Cx) -> bool {
+        self.mounted
+            .iter()
+            .any(|panel| panel.visible && panel.instance.has_open_modal(cx))
     }
 }

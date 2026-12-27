@@ -48,7 +48,7 @@ const ESTOP_INCOMPLETE: [&str; 2] = [
 /// `ArpError::StopUnconfirmed` in Chinese.
 const NOT_CONFIRMED_YET: &str =
     "机器人当时还没有确认停止。等急停旁边那一行显示机器人已确认停止，再点站立 / 复位";
-pub(crate) const ROBOT_STATE_FRESH: Duration = Duration::from_secs(2);
+pub(crate) use dorobot_studio_core::real_teleop::ROBOT_STATE_FRESH;
 // A gesture that waited longer (e.g. while another page was shown) is dropped, not applied late.
 const GESTURE_MAX_AGE: Duration = Duration::from_secs(1);
 // Ignore an ESTOPPED sent before a Reset or rearm that only arrives after it.

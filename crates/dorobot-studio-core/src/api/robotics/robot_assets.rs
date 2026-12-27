@@ -56,6 +56,8 @@ pub struct Compatibility {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RobotAsset {
     pub schema: String,
+    #[serde(default)]
+    pub format: super::mjcf_loader::RobotModelFormat,
     pub meta: ResourceMeta,
     pub content_sha256: String,
     pub archive: PathBuf,
@@ -64,6 +66,8 @@ pub struct RobotAsset {
     pub category: String,
     pub source: String,
     pub license: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapped_profile_id: Option<String>,
     pub files: Vec<AssetFile>,
     pub robot_name: String,
     pub root_link: String,
@@ -416,9 +420,14 @@ pub fn import(data_root: &Path, request: RobotImportRequest) -> Result<RobotAsse
         return Err("Asset package must be a directory / 资产包必须是目录".into());
     }
     let urdf = relative(&root, &request.urdf)?;
-    if !urdf.to_ascii_lowercase().ends_with(".urdf") {
-        return Err("Choose an exported .urdf file / 请选择已导出的URDF文件".into());
-    }
+    let lower_ext = urdf.to_ascii_lowercase();
+    let model_format = if lower_ext.ends_with(".urdf") {
+        super::mjcf_loader::RobotModelFormat::Urdf
+    } else if lower_ext.ends_with(".xml") {
+        super::mjcf_loader::RobotModelFormat::Mjcf
+    } else {
+        return Err("Choose a .urdf or MJCF .xml file / 请选择 .urdf 或 MJCF .xml 文件".into());
+    };
     let srdf = request
         .srdf
         .as_ref()
@@ -457,54 +466,83 @@ pub fn import(data_root: &Path, request: RobotImportRequest) -> Result<RobotAsse
             .map_err(err)?;
     }
     let text = xml(&staging.path().join(&urdf))?;
-    let robot = urdf_rs::read_from_string(&text).map_err(|e| format!("URDF: {e}"))?;
-    let root_link = validate_tree(&robot)?;
-    package_index(staging.path(), &files)?;
-    let doc = roxmltree::Document::parse(&text).map_err(err)?;
-    let joints = doc
-        .root_element()
-        .children()
-        .filter(|n| n.has_tag_name("joint"))
-        .map(xml_value)
-        .collect();
-    let sensors = doc
-        .descendants()
-        .filter(|n| n.has_tag_name("sensor"))
-        .map(xml_value)
-        .collect();
-    let control_interfaces = doc
-        .descendants()
-        .filter(|n| n.has_tag_name("ros2_control") || n.has_tag_name("transmission"))
-        .map(xml_value)
-        .collect();
-    let semantic_groups = if let Some(path) = &srdf {
-        let semantics = xml(&staging.path().join(path))?;
-        let parsed = roxmltree::Document::parse(&semantics).map_err(err)?;
-        if parsed.root_element().tag_name().name() != "robot"
-            || parsed.root_element().attribute("name") != Some(robot.name.as_str())
-        {
-            return Err("SRDF robot name must match URDF".into());
-        }
-        for node in parsed.descendants() {
-            if node.has_tag_name("joint") || node.has_tag_name("passive_joint") {
-                if let Some(name) = node.attribute("name") {
-                    if !robot.joints.iter().any(|j| j.name == name) {
-                        return Err(format!("SRDF references missing joint: {name}"));
+    let (robot_name, root_link, links, joints, sensors, control_interfaces, semantic_groups) =
+        match model_format {
+            super::mjcf_loader::RobotModelFormat::Urdf => {
+                let robot = urdf_rs::read_from_string(&text).map_err(|e| format!("URDF: {e}"))?;
+                let root_link = validate_tree(&robot)?;
+                package_index(staging.path(), &files)?;
+                let doc = roxmltree::Document::parse(&text).map_err(err)?;
+                let joints = doc
+                    .root_element()
+                    .children()
+                    .filter(|n| n.has_tag_name("joint"))
+                    .map(xml_value)
+                    .collect();
+                let sensors = doc
+                    .descendants()
+                    .filter(|n| n.has_tag_name("sensor"))
+                    .map(xml_value)
+                    .collect();
+                let control_interfaces = doc
+                    .descendants()
+                    .filter(|n| n.has_tag_name("ros2_control") || n.has_tag_name("transmission"))
+                    .map(xml_value)
+                    .collect();
+                let semantic_groups = if let Some(path) = &srdf {
+                    let semantics = xml(&staging.path().join(path))?;
+                    let parsed = roxmltree::Document::parse(&semantics).map_err(err)?;
+                    if parsed.root_element().tag_name().name() != "robot"
+                        || parsed.root_element().attribute("name") != Some(robot.name.as_str())
+                    {
+                        return Err("SRDF robot name must match URDF".into());
                     }
-                }
+                    for node in parsed.descendants() {
+                        if node.has_tag_name("joint") || node.has_tag_name("passive_joint") {
+                            if let Some(name) = node.attribute("name") {
+                                if !robot.joints.iter().any(|j| j.name == name) {
+                                    return Err(format!("SRDF references missing joint: {name}"));
+                                }
+                            }
+                        }
+                    }
+                    parsed
+                        .root_element()
+                        .children()
+                        .filter(|n| n.is_element())
+                        .map(xml_value)
+                        .collect()
+                } else {
+                    vec![]
+                };
+                (
+                    robot.name,
+                    root_link,
+                    robot.links.iter().map(|l| l.name.clone()).collect(),
+                    joints,
+                    sensors,
+                    control_interfaces,
+                    semantic_groups,
+                )
             }
-        }
-        parsed
-            .root_element()
-            .children()
-            .filter(|n| n.is_element())
-            .map(xml_value)
-            .collect()
-    } else {
-        vec![]
-    };
-    let mut asset=RobotAsset {schema:"dorobot.robot-asset.v1".into(),meta:request.meta,content_sha256:content_sha256.clone(),archive:staging.path().to_path_buf(),urdf,srdf,
-        category:request.category,source:request.source,license:request.license,files,robot_name:robot.name,root_link,links:robot.links.iter().map(|l|l.name.clone()).collect(),joints,sensors,control_interfaces,semantic_groups,
+            super::mjcf_loader::RobotModelFormat::Mjcf => {
+                let xml_file = staging.path().join(&urdf);
+                let xml_dir = xml_file.parent().unwrap_or(staging.path());
+                let summary =
+                    super::mjcf_loader::parse_mjcf_to_urdf(&text, staging.path(), xml_dir)?;
+                (
+                    summary.robot_name,
+                    summary.root_link,
+                    summary.links,
+                    summary.joints,
+                    summary.sensors,
+                    vec![],
+                    vec![],
+                )
+            }
+        };
+    let mut asset=RobotAsset {schema:"dorobot.robot-asset.v1".into(),format:model_format,meta:request.meta,content_sha256:content_sha256.clone(),archive:staging.path().to_path_buf(),urdf,srdf,
+        category:request.category,source:request.source,license:request.license,mapped_profile_id:None,files,robot_name,root_link,links,joints,sensors,control_interfaces,semantic_groups,
         import:Compatibility{available:true,missing:vec![]},preview:Compatibility::default(),
         simulation:Compatibility{available:false,missing:vec!["Physics/controller/action/observation/sensor adapter not qualified / 尚无经验证的物理、控制、动作、观测和传感器适配".into()]},
         training:Compatibility{available:false,missing:vec!["Capture dataset/action schema/training adapter not qualified / 尚无经验证的数据、动作契约和训练适配".into()]}};
@@ -584,6 +622,11 @@ pub fn load_preview(
 ) -> Result<makepad_urdf_player::robot::Robot, String> {
     verify_files(data_root, asset)?;
     let root = asset_root(data_root, asset)?;
+    if asset.format == super::mjcf_loader::RobotModelFormat::Mjcf
+        || asset.urdf.to_ascii_lowercase().ends_with(".xml")
+    {
+        return super::mjcf_loader::load_mjcf_preview(&root.join(&asset.urdf), &root);
+    }
     let urdf = root.join(&asset.urdf);
     let packages = package_index(&root, &asset.files)?;
     let mut robot = urdf_rs::read_from_string(&xml(&urdf)?).map_err(err)?;
@@ -660,8 +703,11 @@ pub fn configure(
         meta,
         principal_device: device.meta.reference.clone(),
         contract,
+        simulator: SimulatorBackend::Mujoco,
         layout: serde_json::json!({"objects":[]}),
         props: serde_json::json!({}),
+        robot_initial_pose: RobotInitialPose::default(),
+        builtin_sample: false,
     });
     Ok((device, scene))
 }
@@ -690,6 +736,247 @@ pub fn validate_device(store: &ResourceStore, device: &DeviceDefinition) -> Resu
         return Err("Imported contract needs an immutable asset reference".into());
     }
     Ok(())
+}
+
+/// Resolved on-disk built-in robot model for 3D scene editing and dataset replay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuiltinRobotModelSpec {
+    pub model_path: PathBuf,
+    pub assets_dir: PathBuf,
+    pub is_mjcf: bool,
+}
+
+fn dir_has_mesh_files(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if dir_has_mesh_files(&path) {
+                return true;
+            }
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("stl")
+                    || ext.eq_ignore_ascii_case("obj")
+                    || ext.eq_ignore_ascii_case("dae")
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_builtin_data_roots(data_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(env_dir) = std::env::var_os("DOROBOT_STUDIO_DATA_DIR") {
+        if !env_dir.is_empty() {
+            candidates.push(PathBuf::from(env_dir));
+        }
+    }
+    candidates.push(crate::runtime::root().join("data"));
+    for root in data_roots {
+        if !root.as_os_str().is_empty() {
+            candidates.push(root.clone());
+            candidates.push(root.join("data"));
+            if let Some(parent) = root.parent() {
+                candidates.push(parent.join("data"));
+            }
+        }
+    }
+    let mut dedup = Vec::new();
+    for c in candidates {
+        if c.is_dir() && !dedup.contains(&c) {
+            dedup.push(c);
+        }
+    }
+    dedup
+}
+
+/// Resolve a real on-disk URDF/MJCF model with non-empty mesh assets for a robot profile ID.
+/// Shared by both the 3D scene editor (G30) and dataset curation 3D replay (G38).
+pub fn resolve_builtin_robot_model(
+    data_roots: &[PathBuf],
+    profile_id: &str,
+) -> Option<BuiltinRobotModelSpec> {
+    let p = profile_id.trim().to_ascii_lowercase();
+    let roots = collect_builtin_data_roots(data_roots);
+    for data_dir in roots {
+        if p.contains("adora") || p.contains("dora_max") || p.contains("nano") {
+            let base = data_dir.join("adora_nano");
+            if dir_has_mesh_files(&base.join("meshes")) {
+                let urdf = base.join("adora_nano.urdf");
+                if urdf.is_file() {
+                    return Some(BuiltinRobotModelSpec {
+                        model_path: urdf,
+                        assets_dir: base,
+                        is_mjcf: false,
+                    });
+                }
+                let xml = base.join("adora_nano_floating.xml");
+                if xml.is_file() {
+                    return Some(BuiltinRobotModelSpec {
+                        model_path: xml,
+                        assets_dir: base,
+                        is_mjcf: true,
+                    });
+                }
+            }
+        } else if p.contains("so101") || p.contains("so-101") || p.contains("rebot_b601") {
+            let base = data_dir.join("so101");
+            let urdf = base.join("so101_new_calib.urdf");
+            if urdf.is_file() && dir_has_mesh_files(&base.join("assets")) {
+                return Some(BuiltinRobotModelSpec {
+                    model_path: urdf,
+                    assets_dir: base,
+                    is_mjcf: false,
+                });
+            }
+        } else if p.contains("so100") || p.contains("so-100") {
+            let base = data_dir.join("so100");
+            let urdf = base.join("so100.urdf");
+            if urdf.is_file() && dir_has_mesh_files(&base.join("assets")) {
+                return Some(BuiltinRobotModelSpec {
+                    model_path: urdf,
+                    assets_dir: base,
+                    is_mjcf: false,
+                });
+            }
+        } else if p.contains("g1") || p.contains("zealot") || p.is_empty() {
+            let wb = data_dir.join("g1_workbench");
+            let wb_has_meshes = dir_has_mesh_files(&wb.join("meshes"));
+            let wb_urdf = wb.join("g1_workbench.urdf");
+            if wb_urdf.is_file() && wb_has_meshes {
+                return Some(BuiltinRobotModelSpec {
+                    model_path: wb_urdf,
+                    assets_dir: wb,
+                    is_mjcf: false,
+                });
+            }
+            let g1_23 = data_dir.join("robot_profiles").join("g1-23dof");
+            let g1_23_urdf = g1_23.join("g1_23dof_rev_1_0.urdf");
+            if g1_23_urdf.is_file() {
+                if dir_has_mesh_files(&g1_23.join("meshes")) {
+                    return Some(BuiltinRobotModelSpec {
+                        model_path: g1_23_urdf,
+                        assets_dir: g1_23,
+                        is_mjcf: false,
+                    });
+                } else if wb_has_meshes {
+                    return Some(BuiltinRobotModelSpec {
+                        model_path: g1_23_urdf,
+                        assets_dir: wb.clone(),
+                        is_mjcf: false,
+                    });
+                }
+            }
+            let g1_base = data_dir.join("g1");
+            let g1_urdf = g1_base.join("g1.urdf");
+            if g1_urdf.is_file() {
+                if dir_has_mesh_files(&g1_base.join("meshes")) {
+                    return Some(BuiltinRobotModelSpec {
+                        model_path: g1_urdf,
+                        assets_dir: g1_base,
+                        is_mjcf: false,
+                    });
+                } else if wb_has_meshes {
+                    return Some(BuiltinRobotModelSpec {
+                        model_path: g1_urdf,
+                        assets_dir: wb.clone(),
+                        is_mjcf: false,
+                    });
+                }
+            }
+            if wb_has_meshes {
+                for xml_name in ["flat_floating.xml", "flat_fixed.xml"] {
+                    let xml = wb.join(xml_name);
+                    if xml.is_file() {
+                        return Some(BuiltinRobotModelSpec {
+                            model_path: xml,
+                            assets_dir: wb,
+                            is_mjcf: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn proxy_robot_urdf_for_profile(profile_id: &str) -> String {
+    let p = profile_id.to_ascii_lowercase();
+    if p.contains("rebot") || p.contains("ur3") || p.contains("so101") || p.contains("so100") {
+        r#"<robot name="proxy_arm">
+  <link name="base_link">
+    <visual><origin xyz="0 0 0.05"/><geometry><box size="0.20 0.20 0.10"/></geometry><material name="slate"><color rgba="0.28 0.33 0.41 1"/></material></visual>
+    <visual><origin xyz="0 0 0.24" rpy="0 0.15 0"/><geometry><box size="0.09 0.09 0.30"/></geometry><material name="blue"><color rgba="0.23 0.51 0.96 1"/></material></visual>
+    <visual><origin xyz="0.15 0 0.38" rpy="0 -0.25 0"/><geometry><box size="0.28 0.07 0.07"/></geometry><material name="blue2"><color rgba="0.23 0.51 0.96 1"/></material></visual>
+    <visual><origin xyz="0.30 0 0.36"/><geometry><box size="0.08 0.12 0.06"/></geometry><material name="tcp"><color rgba="0.20 0.26 0.34 1"/></material></visual>
+  </link>
+</robot>"#.into()
+    } else {
+        let body = if p.contains("real") {
+            "0.85 0.47 0.02 1"
+        } else {
+            "0.15 0.34 0.65 1"
+        };
+        format!(
+            r#"<robot name="proxy_humanoid">
+  <link name="base_link">
+    <visual><origin xyz="0 0.11 0.35"/><geometry><box size="0.11 0.10 0.68"/></geometry><material name="leg_l"><color rgba="0.28 0.33 0.41 1"/></material></visual>
+    <visual><origin xyz="0 -0.11 0.35"/><geometry><box size="0.11 0.10 0.68"/></geometry><material name="leg_r"><color rgba="0.28 0.33 0.41 1"/></material></visual>
+    <visual><origin xyz="0 0 0.94"/><geometry><box size="0.22 0.32 0.44"/></geometry><material name="torso"><color rgba="{body}"/></material></visual>
+    <visual><origin xyz="0 0 1.30"/><geometry><box size="0.18 0.18 0.20"/></geometry><material name="head"><color rgba="0.20 0.26 0.34 1"/></material></visual>
+    <visual><origin xyz="0.14 0.23 0.95" rpy="0 0.3 0"/><geometry><box size="0.34 0.08 0.08"/></geometry><material name="arm_l"><color rgba="0.13 0.55 0.37 1"/></material></visual>
+    <visual><origin xyz="0.14 -0.23 0.95" rpy="0 0.3 0"/><geometry><box size="0.34 0.08 0.08"/></geometry><material name="arm_r"><color rgba="0.85 0.47 0.02 1"/></material></visual>
+  </link>
+</robot>"#
+        )
+    }
+}
+
+/// Load the best real 3D robot model for `profile_id` / optional imported `asset`.
+/// Returns `(robot, is_proxy)`: `is_proxy == false` means real URDF/MJCF meshes loaded.
+pub fn load_robot_for_profile_or_asset(
+    state_data_root: &Path,
+    profile_id: &str,
+    asset: Option<&RobotAsset>,
+) -> Result<(makepad_urdf_player::robot::Robot, bool), String> {
+    if let Some(a) = asset {
+        if let Ok(loaded) = load_preview(state_data_root, a) {
+            return Ok((loaded, false));
+        }
+    }
+    if let Some(spec) = resolve_builtin_robot_model(&[state_data_root.to_path_buf()], profile_id) {
+        let res = if spec.is_mjcf {
+            super::mjcf_loader::load_mjcf_preview(&spec.model_path, &spec.assets_dir)
+        } else {
+            let base = spec
+                .assets_dir
+                .to_string_lossy()
+                .strip_prefix(r"\\?\")
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| spec.assets_dir.to_string_lossy().into_owned())
+                .replace('\\', "/");
+            makepad_urdf_player::robot::load_robot(&spec.model_path, &base).map_err(err)
+        };
+        if let Ok(loaded) = res {
+            if loaded.links.iter().any(|l| l.mesh_data.is_some()) {
+                return Ok((loaded, false));
+            }
+        }
+    }
+    let proxy = makepad_urdf_player::robot::load_robot_from_string(
+        &proxy_robot_urdf_for_profile(profile_id),
+        "",
+    )
+    .map_err(|e| format!("proxy robot load failed: {e}"))?;
+    Ok((proxy, true))
 }
 
 #[cfg(test)]

@@ -1020,7 +1020,12 @@ impl Backend for FileBackend {
                     self.rescan_hardware();
                 }
             }
-            Intent::DisconnectNanoBase => self.nano_driver.stop(),
+            Intent::DisconnectNanoBase => {
+                self.nano_driver.stop();
+                if self.hardware.nano.is_some() {
+                    self.hardware.nano = Some(self.nano_driver.state.clone());
+                }
+            }
             Intent::HubTransfer { repo, destination } => {
                 if self.hub_rx.is_some() || self.record.recording || self.save_rx.is_some() { self.status = "Finish the active operation before transferring a dataset.".into(); return; }
                 let upload = destination.is_none();
@@ -1425,6 +1430,15 @@ mod tests {
         assert!(backend.status().unwrap().contains("serial device"));
         backend.dispatch(Intent::SelectNanoBase(false));
         assert!(backend.hardware.nano.is_none());
+    }
+
+    #[test]
+    fn disconnect_nano_base_synchronously_clears_active_flag() {
+        let mut backend = FileBackend::new("does/not/exist");
+        backend.dispatch(Intent::SelectNanoBase(true));
+        backend.hardware.nano.as_mut().unwrap().active = true;
+        backend.dispatch(Intent::DisconnectNanoBase);
+        assert!(backend.hardware().nano.as_ref().is_some_and(|n| !n.active));
     }
 
     #[test]

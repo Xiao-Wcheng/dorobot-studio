@@ -15,7 +15,7 @@ pub struct OrchestrationPlugin;
 
 const PANEL: PanelDescriptor = PanelDescriptor {
     id: "orchestration",
-    title: "Orchestration",
+    title: "Live teleop capture",
     legacy_screen: None,
 };
 
@@ -29,7 +29,15 @@ impl StudioPlugin for OrchestrationPlugin {
         }
     }
 
+    fn show_in_toolbox(&self) -> bool {
+        false
+    }
+
     fn register(&self, vm: &mut ScriptVm) {
+        #[cfg(feature = "rerun")]
+        dorobot_studio_core::real_teleop::live_view::register_live_view_launcher(
+            |session, config| Box::new(live_view::LiveView::start(session, config)),
+        );
         screen::script_mod(vm);
     }
 
@@ -55,10 +63,10 @@ mod tests {
             registry.panel_owner("orchestration"),
             Some("dorobot.orchestration")
         );
-        assert!(OrchestrationPlugin.show_in_toolbox());
+        assert!(!OrchestrationPlugin.show_in_toolbox());
         assert_eq!(
             OrchestrationPlugin.descriptor().title,
-            "Orchestration"
+            "Live teleop capture"
         );
 
         let mut cx = Cx::new(Box::new(|_, _| {}));

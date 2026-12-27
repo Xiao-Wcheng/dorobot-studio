@@ -103,7 +103,7 @@ script_mod! {
     mod.widgets.ux.SidebarButton = mod.widgets.ux.QuietButton{
         width: Fill height: 36 min_height: 36
         align: Align{x: 0.0 y: 0.5} padding: Inset{left: 12. right: 12.}
-        draw_text +: {text_style: mod.widgets.ux.TEXT_NAV{}}
+        draw_text +: {text_style: mod.widgets.ux.TEXT_BODY{}}
     }
     mod.widgets.ux.WorkspaceTab = mod.widgets.ux.QuietButton{
         width: Fit height: 38 min_height: 38

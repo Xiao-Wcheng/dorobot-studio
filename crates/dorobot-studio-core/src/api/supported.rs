@@ -48,6 +48,7 @@ impl NanoRuntime {
         if self.child.is_some() {
             return Err("Disconnect the current base first.".into());
         }
+        self.state.mock = mock;
         let port = port.trim();
         if !mock && (!port.starts_with("/dev/") || !std::path::Path::new(port).exists()) {
             return Err("Enter an existing USB serial device under /dev/.".into());
@@ -203,5 +204,12 @@ mod tests {
         assert!(runtime.start(false, "").is_err());
         assert!(runtime.start(false, "/tmp/fake-device").is_err());
         assert!(!runtime.state.active);
+    }
+    #[test]
+    fn u9_d07_mock_flag_preserved_even_if_spawn_fails() {
+        let mut runtime = NanoRuntime::default();
+        let res = runtime.start(true, "");
+        assert!(runtime.state.mock, "mock flag must stay true even when start returns {res:?}");
+        runtime.stop();
     }
 }

@@ -1527,6 +1527,9 @@ fn fixtures() -> RoboticsSnapshot {
             contract,
             layout: json!({}),
             props: json!({}),
+            simulator: Default::default(),
+            robot_initial_pose: Default::default(),
+            builtin_sample: false,
         },
     );
     snapshot

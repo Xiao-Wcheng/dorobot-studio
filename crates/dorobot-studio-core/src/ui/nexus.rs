@@ -80,6 +80,18 @@ impl NexusView {
             for path in [ids!(front.head), ids!(follower.head)] {
                 frame::theme_panel_head(cx, &stage.widget(cx, path), light);
             }
+            let mut robot = stage.widget(cx, ids!(follower.robot));
+            if light > 0.5 {
+                script_apply_eval!(cx, robot, {
+                    sky_horizon: #xE1E3E6 sky_zenith: #xE7E9EC
+                    ground_color: #xD0D3D8 ground2_color: #xC4C8CE grid_color: #x8A919B
+                });
+            } else {
+                script_apply_eval!(cx, robot, {
+                    sky_horizon: #x252A32 sky_zenith: #x1D2229
+                    ground_color: #x343B45 ground2_color: #x2D333D grid_color: #x596574
+                });
+            }
             self.light = Some(style);
         }
         let camera = stage.video_player(cx, ids!(camera));
@@ -179,5 +191,36 @@ impl NexusView {
                 &format!("{}   {} / {}", LABELS[index], measured, target),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn u9_d05_nexus_stage_themes_robot_view_for_dark_mode() {
+        let prev = frame::light_mode();
+        frame::set_light_mode(0.0);
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let stage = cx.with_vm(|vm| {
+            crate::register_ui(vm);
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                mod.widgets.NexusStage{}
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let mut view = NexusView::default();
+        let state = NexusState::default();
+        view.sync(&mut cx, &stage, &state, false);
+        assert!(view.light.is_some());
+        cx.with_vm(|vm| {
+            let errs = vm.take_errors();
+            assert!(errs.is_empty(), "Makepad VM errors in NexusView dark theme: {errs:?}");
+        });
+        frame::set_light_mode(prev);
     }
 }

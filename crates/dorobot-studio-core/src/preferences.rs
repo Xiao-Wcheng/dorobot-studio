@@ -26,6 +26,8 @@ pub struct Session {
     pub capture_destination: Option<String>,
     pub simulation_source: Option<bool>,
     pub nexus: Option<NexusSettings>,
+    #[serde(default)]
+    pub selected_panel: Option<String>,
 }
 
 fn default_speed() -> f64 {
@@ -59,6 +61,7 @@ impl Session {
             capture_destination: Some(backend.workflow().destination),
             simulation_source: Some(backend.workflow().simulation),
             nexus: backend.nexus().map(|state| state.settings.clone()),
+            selected_panel: None,
         }
     }
 
@@ -123,19 +126,53 @@ impl Session {
     }
 }
 
-pub fn path() -> Option<PathBuf> {
+pub fn studio_state_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("DOROBOT_STUDIO_STATE_DIR") {
-        return Some(PathBuf::from(dir).join("session.json"));
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir));
+        }
     }
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    #[cfg(target_os = "macos")]
-    let dir = home.join("Library/Application Support/DoRobot Studio");
-    #[cfg(not(target_os = "macos"))]
-    let dir = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".local/state"))
-        .join("dorobot-studio");
-    Some(dir.join("session.json"))
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            if !local_app_data.is_empty() {
+                return Some(PathBuf::from(local_app_data).join("DoRobot Studio"));
+            }
+        }
+        if let Some(user_profile) = std::env::var_os("USERPROFILE") {
+            if !user_profile.is_empty() {
+                return Some(
+                    PathBuf::from(user_profile)
+                        .join("AppData")
+                        .join("Local")
+                        .join("DoRobot Studio"),
+                );
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            if !home.is_empty() {
+                return Some(PathBuf::from(home).join(".local/state").join("dorobot-studio"));
+            }
+        }
+        return None;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        #[cfg(target_os = "macos")]
+        let dir = home.join("Library/Application Support/DoRobot Studio");
+        #[cfg(not(target_os = "macos"))]
+        let dir = std::env::var_os("XDG_STATE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/state"))
+            .join("dorobot-studio");
+        Some(dir)
+    }
+}
+
+pub fn path() -> Option<PathBuf> {
+    studio_state_dir().map(|dir| dir.join("session.json"))
 }
 
 pub fn load(path: &Path) -> Option<Session> {
@@ -180,5 +217,34 @@ mod tests {
         std::fs::write(&path, b"interrupted").unwrap();
         assert!(load(&path).is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preferences_path_resolves_on_windows_without_home_env() {
+        let prev_state = std::env::var_os("DOROBOT_STUDIO_STATE_DIR");
+        let prev_home = std::env::var_os("HOME");
+        let prev_local = std::env::var_os("LOCALAPPDATA");
+        std::env::remove_var("DOROBOT_STUDIO_STATE_DIR");
+        std::env::remove_var("HOME");
+        std::env::set_var("LOCALAPPDATA", r"C:\tmp\dorobot-appdata");
+        let resolved = path();
+        if let Some(v) = prev_state {
+            std::env::set_var("DOROBOT_STUDIO_STATE_DIR", v);
+        }
+        if let Some(v) = prev_home {
+            std::env::set_var("HOME", v);
+        }
+        if let Some(v) = prev_local {
+            std::env::set_var("LOCALAPPDATA", v);
+        } else {
+            std::env::remove_var("LOCALAPPDATA");
+        }
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            resolved,
+            Some(PathBuf::from(r"C:\tmp\dorobot-appdata\DoRobot Studio\session.json"))
+        );
+        #[cfg(not(target_os = "windows"))]
+        let _ = resolved;
     }
 }
