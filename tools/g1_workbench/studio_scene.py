@@ -18,8 +18,77 @@ SCHEMA = 'dorobot.studio-scene.v1'
 _ID = re.compile(r'[a-z][a-z0-9]*(?:-[a-z0-9]+)*\Z')
 _FIXED = {'g1u1-fixed-dex1-3cam', 'g1-23dof-rev-1-0-dex1-3cam-candidate-v1',
           'dual-ur3-hande-3cam-candidate-v1'}
+_FIXED_ALIASES = {
+    'unitree_g1_23dof_dex1': 'g1u1-fixed-dex1-3cam',
+    'unitree_g1_23dof_dex1_real': 'g1u1-fixed-dex1-3cam',
+}
 _FLOATING = {'zealot-g1-stand23', 'zealot-g1-walk23', 'zealot-g1-walk23-straight'}
 _SENSORS = {'nexus-balanced-v1', 'nexus-balanced-rgbd-v2', 'nexus-balanced-rgbd-v3'}
+_SENSOR_ALIASES = {
+    'dorobot.g1-3cam-rgb.v1': 'nexus-balanced-rgbd-v3',
+    'dorobot.g1-imu-odom.v1': 'zealot.head-rgb.v1',
+}
+_SAMPLE_ENV_ALIASES = {
+    'g1-warehouse-nav-pick': 'g1-nearbench-blocks',
+    'g1-dex1-tabletop': 'g1-nearbench-blocks',
+    'g1-isaac-factory-line': 'g1-nearbench-blocks',
+}
+_ALLOWED_PROP_SOURCES = {'environment_catalog', 'builtin_sample', 'builtin_seed'}
+
+
+def _rgba_to_hex(value):
+    if not isinstance(value, list) or len(value) < 3:
+        return '#8892a0'
+    channels = []
+    for comp in value[:3]:
+        if isinstance(comp, bool) or not isinstance(comp, (int, float)) or not math.isfinite(comp):
+            return '#8892a0'
+        channels.append(max(0, min(255, int(round(float(comp) * 255.0)))))
+    return '#{:02x}{:02x}{:02x}'.format(*channels)
+
+
+def _normalize_editor_prop(item):
+    if not (isinstance(item, dict) and 'primitive' in item and 'visuals' not in item and 'asset' not in item):
+        return item
+    norm_id = re.sub(r'[^a-z0-9]+', '-', str(item.get('id', '')).strip().lower()).strip('-')
+    if not _ID.fullmatch(norm_id):
+        raise ValueError('Prop id must be a lower-case hyphenated identifier')
+    position = _vector(item.get('position', [0., 0., 0.]), f'prop({norm_id}).position')
+    rpy = _vector(item.get('rpy_rad', [0., 0., 0.]), f'prop({norm_id}).rpy_rad')
+    raw_scale = _vector(item.get('scale', [0.1, 0.1, 0.1]), f'prop({norm_id}).scale')
+    sx, sy, sz = (max(abs(v), 1e-3) for v in raw_scale)
+    primitive = str(item.get('primitive', 'box')).strip().lower()
+    if primitive in ('box', 'table'):
+        geom = dict(kind='box', position=[0., 0., 0.], rpy=[0., 0., 0.], size=[sx, sy, sz])
+    elif primitive == 'cylinder':
+        geom = dict(kind='cylinder', position=[0., 0., 0.], rpy=[0., 0., 0.], radius=max(sx, sy) * 0.5, length=sz)
+    elif primitive == 'sphere':
+        geom = dict(kind='sphere', position=[0., 0., 0.], rpy=[0., 0., 0.], radius=max(sx, sy, sz) * 0.5)
+    else:
+        raise ValueError(f'Unsupported editor prop primitive: {primitive!r}')
+    color = _rgba_to_hex(item.get('color_rgba'))
+    return dict(
+        id=norm_id,
+        motion='fixed',
+        position=position,
+        rpy=rpy,
+        semantic='prop',
+        visuals=[dict(geom, color=color)],
+        colliders=[dict(geom, friction=0.7, restitution=0.1)],
+    )
+
+
+def _normalize_waypoints(raw):
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError('layout.waypoints must be a mapping of waypoint names to [x, y, yaw]')
+    out = {}
+    for name, value in raw.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError('Waypoint name must be nonempty text')
+        out[name] = _vector(value, f'layout.waypoints[{name}]')
+    return out
 
 
 def _keys(value, required, optional, label):
@@ -52,6 +121,15 @@ def _digest(value):
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _robot_initial_pose(value):
+    if value is None:
+        return dict(position=[0., 0., 0.], rpy_rad=[0., 0., 0.])
+    _keys(value, set(), {'position', 'rpy_rad'}, 'robot_initial_pose')
+    position = _vector(value.get('position', [0., 0., 0.]), 'robot_initial_pose.position')
+    rpy_rad = _vector(value.get('rpy_rad', [0., 0., 0.]), 'robot_initial_pose.rpy_rad')
+    return dict(position=position, rpy_rad=rpy_rad)
+
+
 def materialize_scene(scene):
     """Return detached environment/model binding; reject every unapplied edit.
 
@@ -73,28 +151,34 @@ def materialize_scene(scene):
     contract = scene.get('contract')
     if not isinstance(contract, dict):
         raise ValueError('Scene requires a robot contract')
-    mode, profile = contract.get('base_mode'), contract.get('robot_profile')
+    mode, raw_profile = contract.get('base_mode'), contract.get('robot_profile')
+    profile = _FIXED_ALIASES.get(raw_profile, raw_profile) if mode == 'fixed' and isinstance(raw_profile, str) else raw_profile
     if mode not in ('fixed', 'floating') or not isinstance(profile, str) or profile not in (_FIXED if mode == 'fixed' else _FLOATING):
         raise ValueError('Unsupported or incompatible principal robot profile/base_mode')
     layout = scene.get('layout')
     if layout is None:
         layout = {}
-    _keys(layout, set(), {'id', 'environment_id', 'observation_profile_id', 'instances'}, 'layout')
+    _keys(layout, set(), {'id', 'environment_id', 'observation_profile_id', 'instances', 'waypoints'}, 'layout')
     if 'id' in layout and 'environment_id' in layout and layout['id'] != layout['environment_id']:
         raise ValueError('Conflicting environment references')
     identifier = layout.get('environment_id', layout.get('id', 'flat' if mode == 'floating' else 'g1-nearbench-blocks'))
-    base = load_environment(identifier)
-    sensor = layout.get('observation_profile_id', 'zealot.head-rgb.v1' if mode == 'floating' else 'nexus-balanced-rgbd-v3')
+    base_env_id = _SAMPLE_ENV_ALIASES.get(identifier, identifier)
+    base = load_environment(base_env_id)
+    waypoints = _normalize_waypoints(layout.get('waypoints'))
+    raw_sensor = layout.get('observation_profile_id', 'zealot.head-rgb.v1' if mode == 'floating' else 'nexus-balanced-rgbd-v3')
+    sensor = _SENSOR_ALIASES.get(raw_sensor, raw_sensor) if isinstance(raw_sensor, str) else raw_sensor
     if not isinstance(sensor, str) or sensor not in ({'zealot.head-rgb.v1'} if mode == 'floating' else _SENSORS):
         raise ValueError('Unsupported observation profile for the principal robot')
-    if contract.get('sensor_profile', sensor) != sensor:
+    raw_contract_sensor = contract.get('sensor_profile', sensor)
+    contract_sensor = _SENSOR_ALIASES.get(raw_contract_sensor, raw_contract_sensor) if isinstance(raw_contract_sensor, str) else raw_contract_sensor
+    if contract_sensor != sensor:
         raise ValueError('Scene observation profile disagrees with its robot contract')
 
     props = scene.get('props')
     if props is None or props == []:
         props = {}
-    _keys(props, set(), {'source', 'objects'}, 'props')
-    if props.get('source', 'environment_catalog') != 'environment_catalog':
+    _keys(props, set(), {'source', 'objects', 'cameras'}, 'props')
+    if props.get('source', 'environment_catalog') not in _ALLOWED_PROP_SOURCES:
         raise ValueError('Unsupported prop source; asset paths and downloads are not supported')
     additions = props.get('objects', [])
     if not isinstance(additions, list):
@@ -102,7 +186,8 @@ def materialize_scene(scene):
     document = deepcopy(base)
     indices = {item['id']: index for index, item in enumerate(document['objects'])}
     added = set()
-    for item in additions:
+    for raw_item in additions:
+        item = _normalize_editor_prop(raw_item)
         if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not _ID.fullmatch(item['id']):
             raise ValueError('Prop id must be a lower-case hyphenated identifier')
         key = item['id']
@@ -143,6 +228,9 @@ def materialize_scene(scene):
         else:
             raise ValueError('Unsupported device/instance role; only one principal robot and props are supported')
 
+    robot_pose = _robot_initial_pose(scene.get('robot_initial_pose'))
+    robot_pose_is_origin = not any(robot_pose['position'] + robot_pose['rpy_rad'])
+
     document = validate_environment_document(document)
     custom = document != base
     if custom:
@@ -153,7 +241,11 @@ def materialize_scene(scene):
     canonical = dict(schema=SCHEMA, source_ref=source, principal_device=principal,
                      robot_contract=deepcopy(contract), principal_placement=placement,
                      observation_profile_id=sensor, environment_contract=environment_identity)
+    if not robot_pose_is_origin:
+        canonical['robot_initial_pose'] = robot_pose
     return dict(environment=document, environment_contract=environment_identity,
                 custom_environment=custom, robot_profile_id=profile, observation_profile_id=sensor,
+                base_environment_id=base_env_id, waypoints=deepcopy(waypoints),
                 source_ref=source, principal_placement=placement,
+                robot_initial_pose=robot_pose,
                 canonical_scene=canonical, scene_contract=dict(schema=SCHEMA, sha256=_digest(canonical)))

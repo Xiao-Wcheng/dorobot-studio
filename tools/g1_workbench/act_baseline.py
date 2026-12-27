@@ -262,12 +262,39 @@ def torch_setup(seed=42, threads=4):
     torch.manual_seed(seed)
     random.seed(seed)
     np.random.seed(seed)
-    torch.hub.set_dir(str(PROJECT/'.cache/torch'))
+    bp = backbone_path()
+    hub_dir = bp.parent.parent if (bp.is_file() and bp.parent.name == 'checkpoints') else (PROJECT/'.cache/torch')
+    torch.hub.set_dir(str(hub_dir))
     return torch
 
 
+def _has_valid_resnet18_prefix(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        with path.open('rb') as stream:
+            return hashlib.file_digest(stream, 'sha256').hexdigest().startswith('f37072fd')
+    except OSError:
+        return False
+
+
 def backbone_path():
-    return PROJECT/'.cache/torch/checkpoints/resnet18-f37072fd.pth'
+    filename = 'resnet18-f37072fd.pth'
+    primary = PROJECT/'.cache/torch/checkpoints'/filename
+    candidates = [primary]
+    torch_home = os.environ.get('TORCH_HOME', '').strip()
+    if torch_home:
+        th = Path(torch_home)
+        candidates.extend([th/'hub/checkpoints'/filename, th/'checkpoints'/filename])
+    candidates.append(Path.home()/'.cache/torch/hub/checkpoints'/filename)
+    candidates.append(Path.home()/'.cache/torch/checkpoints'/filename)
+    for cand in candidates:
+        if _has_valid_resnet18_prefix(cand):
+            return cand
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return primary
 
 
 def setup_policy(device='cpu', *, random_backbone=False):

@@ -41,23 +41,99 @@ def evaluate_rules(rules,sources):
     return None if value is None else value is rules['value']
 
 
+def _validate_vlm_endpoint(endpoint):
+    parsed = urllib.parse.urlsplit(endpoint)
+    host = (parsed.hostname or '').strip().lower()
+    if parsed.scheme not in ('http', 'https') or not host:
+        raise ValueError('VLM endpoint must be an HTTP(S) URL with a valid host')
+    if parsed.username or parsed.password:
+        raise ValueError('VLM endpoint must not embed credentials')
+    is_loopback = host in ('localhost', '127.0.0.1', '::1')
+    if not is_loopback and parsed.scheme != 'https':
+        raise ValueError('Non-loopback VLM endpoints must use HTTPS')
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            'VLM endpoint redirects are forbidden to prevent credential leakage',
+            headers,
+            fp,
+        )
+
+
 def endpoint_reply(agent,messages,tools=None):
     endpoint=agent['endpoint'].rstrip('/')
     if not endpoint.endswith('/chat/completions'):endpoint+='/chat/completions'
-    config=agent.get('parameters') or {};key=os.environ.get(config.get('api_key_env','DOROBOT_ROBOTICS_LLM_API_KEY'))
+    _validate_vlm_endpoint(endpoint)
+    config=agent.get('parameters') or {}
+    env_name=config.get('api_key_env','DOROBOT_ROBOTICS_LLM_API_KEY')
+    if not isinstance(env_name,str) or (env_name!='DOROBOT_ROBOTICS_LLM_API_KEY' and not env_name.startswith('DOROBOT_VLM_')):
+        raise ValueError('VLM credential env var must use DOROBOT_VLM_* prefix or default DOROBOT_ROBOTICS_LLM_API_KEY')
+    key=os.environ.get(env_name)
     payload=dict(model=agent['model'],messages=messages)
     if tools:payload.update(tools=tools,tool_choice='auto')
     headers={'Content-Type':'application/json'}
     if key:headers['Authorization']='Bearer '+key
     call=urllib.request.Request(endpoint,data=json.dumps(payload,ensure_ascii=False).encode(),headers=headers)
-    with urllib.request.urlopen(call,timeout=float(config.get('timeout_seconds',60))) as response:reply=json.load(response)
+    opener=urllib.request.build_opener(_NoRedirectHandler())
+    with opener.open(call,timeout=float(config.get('timeout_seconds',60))) as response:reply=json.load(response)
     return reply['choices'][0]['message']
+
+
+HANDLESS_PROFILES = frozenset({'agibot_a3', 'agibot_a3_vlm_nav'})
+WHOLE_BODY_G1_PROFILES = frozenset({
+    'zealot-g1-walk23',
+    'zealot-g1-stand23',
+    'zealot-g1-walk23-straight',
+    'unitree_g1_23dof_dex1',
+    'unitree_g1_23dof_dex1_real',
+    'g1_nav_v2',
+})
+
+
+def contracts_compatible(contracts):
+    """Exact contract match OR shared Unitree G1 23-DoF whole-body capability family."""
+    if not contracts:
+        return True
+    if all(contract == contracts[0] for contract in contracts[1:]):
+        return True
+    return all(
+        isinstance(contract, dict) and contract.get('robot_profile') in WHOLE_BODY_G1_PROFILES
+        for contract in contracts
+    )
+
+
+def check_profile_capability_gate(profile_id, steps):
+    """Fail closed if a handless profile attempts non-stub manipulation steps."""
+    if not isinstance(profile_id, str):
+        return []
+    exact = profile_id.strip().lower()
+    if exact not in HANDLESS_PROFILES:
+        return []
+    issues = []
+    for index, step in enumerate(steps):
+        if step.get('simulation_stub'):
+            continue
+        action_kind = str(step.get('action_kind') or '').strip().lower()
+        if action_kind in ('vlm', 'nav', 'vlm_readonly', 'nav_readonly'):
+            continue
+        issues.append(
+            f'Handless profile {exact!r} cannot execute manipulation step {index}: '
+            'only simulation_stub or read-only vlm/nav steps are permitted'
+        )
+    return issues
 
 
 def orchestration_issues(document,resources):
     from studio_runtime import resource
     config=document.get('parameters') or {};issues=[]
-    if set(config)-{'bindings','retry_limit','timeout_sim_s','cancel_propagates'}:issues.append('Unsupported orchestration execution settings; per_step branches are not implemented')
+    if set(config)-{'bindings','retry_limit','timeout_sim_s','cancel_propagates','profile_id'}:issues.append('Unsupported orchestration execution settings; per_step branches are not implemented')
+    profile_id = document.get('profile_id') or config.get('profile_id')
+    if profile_id:
+        issues.extend(check_profile_capability_gate(profile_id, document.get('steps', [])))
     retries=config.get('retry_limit',0);timeout=config.get('timeout_sim_s',30)
     if type(retries) is not int or not 0<=retries<=3:issues.append('retry_limit must be 0..3')
     if type(timeout) not in (int,float) or not 0<timeout<=3600:issues.append('timeout_sim_s must be positive and at most 3600')
@@ -106,7 +182,7 @@ def dependency_issues(resources,skills):
             device=resource(resources,'devices',skill['device'])
             contracts=[definition['contract'],task['contract'],scene['contract'],device['contract']]
             if skill.get('model'):contracts.append(resource(resources,'models',skill['model'])['contract'])
-            if any(contract!=contracts[0] for contract in contracts[1:]):raise ValueError('Skill contracts are incompatible')
+            if not contracts_compatible(contracts):raise ValueError('Skill contracts are incompatible')
             if not definition.get('call_schema') or not isinstance(definition['call_schema'],dict):raise ValueError('Missing input call schema')
             conditions=task['conditions']
             if not (task.get('configuration') or {}).get('native_operation') and not conditions.get('observables'):

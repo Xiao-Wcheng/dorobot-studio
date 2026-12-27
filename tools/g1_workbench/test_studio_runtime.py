@@ -670,4 +670,154 @@ class ExecutionGuards(unittest.TestCase):
         owner.load_scene.assert_not_called()
 
 
+class KinematicSampleFallbackG59c(unittest.TestCase):
+    def _make_owner(self, root):
+        owner=Owner.__new__(Owner)
+        owner.root=Path(root)
+        owner.runtime=None;owner.role=None;owner.scene_ref=None;owner.model_ref=None;owner.model=None;owner.task=None
+        owner.loaded_skills={};owner.slot_models={}
+        owner.sim_base_pose=[0.,0.,0.];owner.scene_waypoints={};owner.scene_objects=[]
+        owner._last_motion_end_ns=0;owner.execution_budget=None;owner.cancel_receipt=None
+        owner.stop=threading.Event();owner.cancel=threading.Event()
+        owner.active=None;owner.context=None;owner.context_lock=threading.Lock()
+        owner.emitted=[]
+        owner.emit=lambda ctx,event,**fields: owner.emitted.append((event,fields))
+        return owner
+
+    def _warehouse_scene(self, *, builtin_sample=True, simulator='mujoco', profile='unitree_g1_23dof_dex1', source='builtin_sample'):
+        return dict(
+            meta=dict(reference=dict(id='g1-warehouse-nav-pick',version=1),name='Warehouse'),
+            principal_device=dict(id='g1-dex1-sim-device',version=1),
+            contract=dict(robot_profile=profile,base_mode='fixed',sensor_profile='dorobot.g1-3cam-rgb.v1'),
+            simulator=simulator,
+            builtin_sample=builtin_sample,
+            layout=dict(environment_id='g1-warehouse-nav-pick',
+                waypoints=dict(home=[0.,0.,0.],pick_zone=[1.2,0.35,0.]),instances=[]),
+            props=dict(cameras=['head_rgb','left_wrist_rgb','right_wrist_rgb'],source=source,
+                objects=[dict(id='red-cube',name='Red Cube',primitive='box',
+                    position=[1.48,0.32,0.82],rpy_rad=[0.,0.,0.],scale=[0.08,0.08,0.08],color_rgba=[0.9,0.2,0.2,1.0])]),
+        )
+
+    def test_red_green_g59c_builtin_mujoco_sample_admits_kinematic_sample_without_native_sim_and_fails_closed_for_physics(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            owner=self._make_owner(tmpdir)
+            scene_doc=self._warehouse_scene()
+            nav_ref=dict(id='skill-g1-nav',version=1)
+            grasp_ref=dict(id='skill-g1-warehouse-grasp',version=1)
+            nav_def=dict(id='task.g1-nav',version=1)
+            grasp_def=dict(id='task.g1-grasp',version=1)
+            scene_ref=scene_doc['meta']['reference']
+            resources=dict(
+                scenes={'g1-warehouse-nav-pick@1':scene_doc},
+                skill_instances={
+                    'skill-g1-nav@1':dict(meta=dict(reference=nav_ref),definition=nav_def,
+                        model=dict(id='g1-nav-waypoint-ctrl',version=1),enabled=True,
+                        arguments=dict(capability_slot='navigation',builtin_sample=True)),
+                    'skill-g1-warehouse-grasp@1':dict(meta=dict(reference=grasp_ref),definition=grasp_def,
+                        model=dict(id='g1-act-cube-grasp-ckpt',version=1),enabled=True,
+                        arguments=dict(capability_slot='manipulation',builtin_sample=True)),
+                },
+                skill_definitions={
+                    'task.g1-nav@1':dict(meta=dict(reference=nav_def,name='Nav'),task=dict(id='t-nav',version=1),call_schema={}),
+                    'task.g1-grasp@1':dict(meta=dict(reference=grasp_def,name='Grasp'),task=dict(id='t-grasp',version=1),call_schema={}),
+                },
+                tasks={
+                    't-nav@1':dict(meta=dict(reference=dict(id='t-nav',version=1)),scene=scene_ref,configuration={}),
+                    't-grasp@1':dict(meta=dict(reference=dict(id='t-grasp',version=1)),scene=scene_ref,configuration={}),
+                },
+                models={
+                    'g1-nav-waypoint-ctrl@1':dict(provenance=dict(builtin_sample=True)),
+                    'g1-act-cube-grasp-ckpt@1':dict(provenance=dict(builtin_sample=True)),
+                },
+            )
+            with patch('native_simulation.current',return_value=False):
+                load_ctx=dict(request_id='req-1',job_id='job-1',generation=1,resources=resources,
+                    request=dict(operation='load_scene',scene=scene_ref,parameters={}))
+                _,ev,_=owner.execute(load_ctx)
+                self.assertTrue(ev['resident'])
+                self.assertIs(ev['physics_started'],False)
+                self.assertEqual(ev['state_origin'],'kinematic_sample')
+                self.assertIs(owner.runtime.is_kinematic_sample,True)
+                self.assertTrue(any(e=='scene_loaded' for e,_ in owner.emitted))
+
+                pose=owner.query_sensor('sensor_get_pose',{})
+                self.assertEqual(pose['state_origin'],'kinematic_sample')
+                self.assertIs(pose['physics_started'],False)
+
+                owner.execute(dict(request_id='req-2',job_id='job-2',generation=2,resources=resources,
+                    request=dict(operation='load_skill',skill=nav_ref,scene=scene_ref,parameters={})))
+                owner.execute(dict(request_id='req-3',job_id='job-3',generation=3,resources=resources,
+                    request=dict(operation='load_skill',skill=grasp_ref,scene=scene_ref,parameters={})))
+                ok_nav,ev_nav,_=owner.execute(dict(request_id='req-4',job_id='job-4',generation=4,resources=resources,
+                    request=dict(operation='invoke_skill',skill=nav_ref,scene=scene_ref,
+                        parameters=dict(arguments=dict(waypoint='pick_zone')))))
+                self.assertTrue(ok_nav)
+                self.assertGreater(owner.runtime.sim.time,0.0)
+                self.assertEqual(ev_nav['assessment']['state_origin'],'kinematic_sample')
+                self.assertIs(ev_nav['assessment']['physics_started'],False)
+
+                ok_grasp,ev_grasp,_=owner.execute(dict(request_id='req-5',job_id='job-5',generation=5,resources=resources,
+                    request=dict(operation='invoke_skill',skill=grasp_ref,scene=scene_ref,
+                        parameters=dict(arguments=dict(target_object='red_cube')))))
+                self.assertTrue(ok_grasp)
+                self.assertEqual(ev_grasp['assessment']['state_origin'],'kinematic_sample')
+                self.assertIs(ev_grasp['assessment']['physics_started'],False)
+
+                self.assertIs(owner.runtime.request('studio/stop',dict(reason='cancel'))['stopped'],True)
+                for route in ('collection/start','studio/act/load','workflow/model/run'):
+                    with self.subTest(route=route),self.assertRaisesRegex(RuntimeError,'Native simulation is missing or stale'):
+                        owner.runtime.request(route,{})
+
+                # Non-builtin, Nexus simulator, and Hand-E scenes must NOT use kinematic_sample fallback.
+                for label,doc in [
+                    ('non_builtin',self._warehouse_scene(builtin_sample=False,source='environment_catalog')),
+                    ('nexus_sim',self._warehouse_scene(simulator='nexus')),
+                    ('hand_e',self._warehouse_scene(profile='dual-ur3-hande-3cam-candidate-v1')),
+                ]:
+                    with self.subTest(reject=label):
+                        fresh=self._make_owner(tmpdir)
+                        if label=='hand_e':
+                            doc['contract']['sensor_profile']='nexus-balanced-rgbd-v2'
+                            doc['layout']['observation_profile_id']='nexus-balanced-rgbd-v2'
+                        with patch('studio_runtime.StudioRuntime',side_effect=RuntimeError('Native simulation is missing or stale')) as sr:
+                            with self.assertRaisesRegex(RuntimeError,'Native simulation is missing or stale'):
+                                fresh.load_scene(dict(request_id='req-rej',job_id='j-rej',generation=1),doc)
+                            sr.assert_called_once()
+                        self.assertIsNone(fresh.runtime)
+                        self.assertIsNone(fresh.role)
+
+    def test_red_green_g59c_failed_load_scene_clears_dead_runtime_allowing_clean_retry(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            owner=self._make_owner(tmpdir)
+            scene_doc=self._warehouse_scene()
+
+            dead_stop=threading.Event();dead_stop.set()
+            dead_rt=SimpleNamespace(
+                stop=dead_stop,
+                ready=threading.Event(),
+                error='Native simulation is missing or stale',
+                thread=SimpleNamespace(join=Mock(),is_alive=lambda:False),
+            )
+            good_ready=threading.Event();good_ready.set()
+            good_rt=SimpleNamespace(
+                stop=threading.Event(),
+                ready=good_ready,
+                error=None,
+                thread=SimpleNamespace(join=Mock(),is_alive=lambda:False),
+                _display_interest=0.0,
+            )
+            with patch('native_simulation.current',return_value=True):
+                with patch('studio_runtime.StudioRuntime',side_effect=[dead_rt,good_rt]) as sr:
+                    with self.assertRaisesRegex(RuntimeError,'Native simulation is missing or stale'):
+                        owner.load_scene(dict(request_id='req-fail',job_id='j-fail',generation=1),scene_doc)
+                    self.assertIsNone(owner.runtime)
+                    self.assertIsNone(owner.role)
+                    dead_rt.thread.join.assert_called_once()
+
+                    owner.load_scene(dict(request_id='req-ok',job_id='j-ok',generation=2),scene_doc)
+                    self.assertIs(owner.runtime,good_rt)
+                    self.assertEqual(owner.role,'manipulation')
+                    self.assertEqual(sr.call_count,2)
+
+
 if __name__=='__main__':unittest.main()

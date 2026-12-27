@@ -263,5 +263,25 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(measured['phase'],'completed');self.assertEqual(measured['result']['reason'],'Configured time budget ended')
         self.assertIn('task success is only',measured['completion_semantics'])
 
+    def test_dora_dependencies_probes_1_1_0_then_falls_back_to_1_0_1(self):
+        from orchestration import dora_dependencies
+        with tempfile.TemporaryDirectory() as tmp:
+            dora_bin = Path(tmp) / ('dora.exe' if sys.platform == 'win32' else 'dora')
+            dora_bin.write_text('stub', encoding='utf-8')
+            calls = []
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd[-1])
+                if cmd[-1].endswith('@1.1.0'):
+                    return subprocess.CompletedProcess(cmd, 1, '', 'missing')
+                return subprocess.CompletedProcess(cmd, 0, tmp + '\n', '')
+            with patch('importlib.util.find_spec', return_value=object()), \
+                 patch('shutil.which', return_value='mise'), \
+                 patch('subprocess.run', side_effect=fake_run):
+                info = dora_dependencies()
+            self.assertTrue(info['dora'])
+            self.assertEqual(info['version'], '1.0.1')
+            self.assertTrue(calls[0].endswith('@1.1.0'))
+            self.assertTrue(calls[1].endswith('@1.0.1'))
+
 
 if __name__=='__main__':unittest.main()

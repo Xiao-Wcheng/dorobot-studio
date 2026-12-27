@@ -17,12 +17,18 @@ import time
 from act_baseline import (FrozenDataset,check_file,safe_file,read_json,requested_label,
                           write_json,publish_directory,processors,torch_setup,
                           backbone_path,ProgressWriter,validate_resume_identity)
+from local_paths import io_path
 from studio_models import SCHEMA,LEGACY_SCHEMA
-from robot_profiles import G1_23_ID,G1_23_ACTION_NAMES
+try:
+    from robot_profiles import G1_23_ID, G1_23_ACTION_NAMES
+except ImportError:
+    G1_23_ID = None
+    G1_23_ACTION_NAMES = ()
 
 
 def frozen_requested_label(frame,robot):
     """Known custom G1 mapping, using only its immutable controller contract."""
+    from robot_profiles import G1_23_ID,G1_23_ACTION_NAMES
     model=robot.get('model_contract',{})
     expected=list(G1_23_ACTION_NAMES)
     if (robot.get('schema')!='dorobot.manipulation-robot.v1' or robot.get('profile_id')!=G1_23_ID
@@ -135,6 +141,251 @@ class BundleDataset(FrozenDataset):
         return value
 
 
+def _derive_action_units(action_names, robot_type):
+    units = []
+    rt = str(robot_type or '').strip().lower()
+    for name in action_names:
+        low = str(name).lower()
+        if low in ('vx', 'vy', 'base_vx', 'base_vy'):
+            units.append('m/s')
+        elif low in ('wz', 'base_wz'):
+            units.append('rad/s')
+        elif 'dex1_gripper' in low or (rt == 'rebot_b601_rs' and low == 'gripper'):
+            units.append('normalized')
+        elif 'gripper' in low:
+            units.append('m')
+        else:
+            units.append('rad')
+    return units
+
+
+class LeRobotV3Dataset(FrozenDataset):
+    """ACT dataset backed directly by official LeRobot v3.0 Parquet episodes (+ optional PNG cameras)."""
+
+    def __init__(self, bundle, *, release_id=None, cancelled=None, skip_manifest_rehash=False):
+        import numpy as np
+        import pyarrow.parquet as pq
+        from PIL import Image
+        from studio_dataset_pipeline import inspect_lerobot_v3_dataset
+
+        self.root = Path(bundle).resolve(strict=True)
+        if cancelled and cancelled():
+            raise InterruptedError('ACT cancelled while validating LeRobot v3 input; no optimizer existed')
+        self.report = inspect_lerobot_v3_dataset(
+            self.root,
+            skip_manifest_rehash=bool(skip_manifest_rehash),
+        )
+        self.verified_files = len(self.report['files_sha256'])
+        self.camera_names = list(self.report.get('camera_names') or [])
+        self.camera_shapes = dict(self.report.get('camera_shapes') or {})
+        self.image_shape = None
+        self.has_env_state = not bool(self.camera_names)
+        self.frames = {}
+        self.frame_indices = {}
+        self.episode_indices = {}
+        self.env_states = {}
+        self.labels = {}
+        self.embedded_images = {}
+        self.env_state_source = 'observation.environment_state' if self.has_env_state else None
+        table_cache = {}
+        eids = []
+        for ep in self.report['episodes']:
+            if cancelled and cancelled():
+                raise InterruptedError('ACT cancelled before loading episode; no optimizer existed')
+            eid = ep['id']
+            ep_idx = int(ep['episode_index'])
+            pq_path = str(ep['path'])
+            if pq_path not in table_cache:
+                table_cache[pq_path] = pq.read_table(Path(pq_path))
+            table = table_cache[pq_path]
+            ep_col = table.column('episode_index').to_pylist()
+            row_ids = [idx for idx, val in enumerate(ep_col) if int(val) == ep_idx]
+            all_states = table.column('observation.state').to_pylist()
+            all_actions = table.column('action').to_pylist()
+            state_arr = np.asarray([all_states[i] for i in row_ids], dtype=np.float32)
+            action_arr = np.asarray([all_actions[i] for i in row_ids], dtype=np.float32)
+            if 'frame_index' in table.column_names:
+                all_fidx = table.column('frame_index').to_pylist()
+                fidx_list = [int(all_fidx[i]) for i in row_ids]
+            else:
+                fidx_list = list(range(len(row_ids)))
+            if self.has_env_state:
+                if 'observation.environment_state' in table.column_names:
+                    all_env = table.column('observation.environment_state').to_pylist()
+                    env_arr = np.asarray([all_env[i] for i in row_ids], dtype=np.float32)
+                else:
+                    env_arr = state_arr.copy()
+                    self.env_state_source = 'proprioceptive_fallback'
+                self.env_states[eid] = env_arr
+            if self.camera_names:
+                import io as _io
+                ep_imgs = {}
+                for cam_key in self.camera_names:
+                    if cam_key in table.column_names:
+                        col_vals = table.column(cam_key).to_pylist()
+                        raw_list = [col_vals[i]['bytes'] for i in row_ids]
+                        ep_imgs[cam_key] = raw_list
+                        if cam_key not in self.camera_shapes:
+                            with Image.open(_io.BytesIO(raw_list[0])) as src:
+                                if src.mode != 'RGB':
+                                    raise ValueError(f'Camera PNG must be RGB: {cam_key}')
+                                w, h = src.size
+                                self.camera_shapes[cam_key] = [3, int(h), int(w)]
+                    elif cam_key not in self.camera_shapes:
+                        p_h = self.root / 'images' / cam_key / f'episode-{ep_idx:06d}' / f'frame-{fidx_list[0]:06d}.png'
+                        p_u = self.root / 'images' / cam_key / f'episode_{ep_idx:06d}' / f'frame_{fidx_list[0]:06d}.png'
+                        first_png = p_h if p_h.is_file() else p_u
+                        with Image.open(first_png) as src:
+                            if src.mode != 'RGB':
+                                raise ValueError(f'Camera PNG must be RGB: {first_png}')
+                            w, h = src.size
+                            self.camera_shapes[cam_key] = [3, int(h), int(w)]
+                if ep_imgs:
+                    self.embedded_images[eid] = ep_imgs
+                if self.image_shape is None and self.camera_names[0] in self.camera_shapes:
+                    self.image_shape = list(self.camera_shapes[self.camera_names[0]])
+            self.frames[eid] = state_arr
+            self.frame_indices[eid] = fidx_list
+            self.episode_indices[eid] = ep_idx
+            self.labels[eid] = action_arr
+            eids.append(eid)
+        self.state_dimension = int(self.report['state_dim'])
+        self.action_dimension = int(self.report['action_dim'])
+        self.env_dimension = int(next(iter(self.env_states.values())).shape[1]) if self.has_env_state else 0
+        if len(eids) >= 2:
+            self.splits = dict(train=eids[:-1], val=eids[-1:])
+            self.diagnostic_only = False
+            self.sampling_scope = None
+        else:
+            self.splits = dict(train=eids, val=[])
+            self.diagnostic_only = True
+            self.sampling_scope = {'kind': 'single-training-episode-overfit', 'episode_ids': list(eids)}
+        resolved_id = release_id or f"lerobot-v3-{self.report['dataset_sha256'][:12]}"
+        resolved_release_sha = self.report['dataset_release_sha256'] or self.report['dataset_sha256']
+        self.release = dict(
+            id=resolved_id,
+            release_sha256=resolved_release_sha,
+            dataset_sha256=self.report['dataset_sha256'],
+        )
+        real_names = list(self.report.get('action_names') or [])
+        if len(real_names) != self.action_dimension:
+            raise ValueError(
+                f'LeRobot v3 info.json action names length ({len(real_names)}) must match action_dim ({self.action_dimension})'
+            )
+        robot_type = self.report.get('robot_type') or 'lerobot_v3'
+        action_units = _derive_action_units(real_names, robot_type)
+        self.robot = dict(
+            profile_id=robot_type,
+            action_names=real_names,
+            action_units=action_units,
+            camera_channels=list(self.camera_names),
+        )
+        from studio_edge_export import _load_real_robot_profile
+        real_prof = _load_real_robot_profile(robot_type)
+        if isinstance(real_prof, dict) and list(real_prof.get('joint_names') or []) == real_names:
+            for src_key in ('action_lower', 'action_upper', 'max_delta_per_step', 'units', 'control_mode', 'control_topic', 'required_cameras'):
+                if src_key in real_prof:
+                    self.robot[src_key] = copy.deepcopy(real_prof[src_key])
+            if isinstance(real_prof.get('units'), list) and len(real_prof['units']) == len(real_names):
+                self.robot['action_units'] = list(real_prof['units'])
+        train_states = np.concatenate([self.frames[eid] for eid in self.splits['train']], axis=0)
+        train_actions = np.concatenate([self.labels[eid] for eid in self.splits['train']], axis=0)
+        self.stats = {
+            'observation.state': dict(mean=train_states.mean(0).tolist(), std=np.maximum(train_states.std(0), 1e-3).tolist()),
+            'action': dict(mean=train_actions.mean(0).tolist(), std=np.maximum(train_actions.std(0), 1e-3).tolist()),
+        }
+        if self.has_env_state:
+            train_envs = np.concatenate([self.env_states[eid] for eid in self.splits['train']], axis=0)
+            self.stats['observation.environment_state'] = dict(
+                mean=train_envs.mean(0).tolist(), std=np.maximum(train_envs.std(0), 1e-3).tolist()
+            )
+        for index in range(len(self.camera_names)):
+            self.stats[f'observation.images.camera{index+1}'] = dict(
+                mean=[.485, .456, .406], std=[.229, .224, .225]
+            )
+
+    def sample(self, rng, chunk=10, split='train', *, eid=None, index=None, return_location=False):
+        import numpy as np
+        import torch
+        from PIL import Image
+
+        ids = self.splits[split]
+        if not ids:
+            raise ValueError(f'Dataset has no episodes in split={split!r}')
+        eid = eid if eid is not None else ids[int(rng.integers(len(ids)))]
+        if eid not in ids:
+            raise ValueError(f'Requested episode {eid!r} does not belong to split={split!r}')
+        states = self.frames[eid]
+        actions = self.labels[eid]
+        n = len(states)
+        index = index if index is not None else int(rng.integers(n))
+        if type(index) is not int or not 0 <= index < n or type(chunk) is not int or chunk < 1:
+            raise ValueError('Invalid frame/horizon')
+        positions = np.arange(index, index + chunk)
+        value = {
+            'observation.state': torch.tensor(states[index], dtype=torch.float32),
+            'action': torch.tensor(actions[np.minimum(positions, n - 1)], dtype=torch.float32).unsqueeze(0),
+            'action_is_pad': torch.tensor(positions >= n, dtype=torch.bool).unsqueeze(0),
+        }
+        if self.has_env_state:
+            value['observation.environment_state'] = torch.tensor(self.env_states[eid][index], dtype=torch.float32)
+        if self.camera_names:
+            import io as _io
+            ep_idx = self.episode_indices[eid]
+            fidx = self.frame_indices[eid][index]
+            emb = self.embedded_images.get(eid) or {}
+            for i, cam_key in enumerate(self.camera_names):
+                if cam_key in emb:
+                    with Image.open(_io.BytesIO(emb[cam_key][index])) as src:
+                        if src.mode != 'RGB':
+                            raise ValueError(f'Embedded camera PNG must be RGB: {cam_key}')
+                        value[f'observation.images.camera{i+1}'] = torch.from_numpy(np.array(src)).permute(2, 0, 1).float() / 255
+                else:
+                    p_h = self.root / 'images' / cam_key / f'episode-{ep_idx:06d}' / f'frame-{fidx:06d}.png'
+                    p_u = self.root / 'images' / cam_key / f'episode_{ep_idx:06d}' / f'frame_{fidx:06d}.png'
+                    png_path = p_h if p_h.is_file() else p_u
+                    with Image.open(png_path) as src:
+                        if src.mode != 'RGB':
+                            raise ValueError(f'Camera PNG must be RGB: {png_path}')
+                        value[f'observation.images.camera{i+1}'] = torch.from_numpy(np.array(src)).permute(2, 0, 1).float() / 255
+        if return_location:
+            return value, dict(episode_id=eid, selected_frame_index=index, source_frame_index=self.frame_indices[eid][index])
+        return value
+
+    def manifest(self):
+        data = dict(
+            schema=SCHEMA,
+            policy='ACT',
+            format='lerobot_v3',
+            codebase_version='v3.0',
+            language_conditioned=False,
+            action_names=list(self.robot['action_names']),
+            cameras=list(self.camera_names),
+            input_cameras={name: f'observation.images.camera{i+1}' for i, name in enumerate(self.camera_names)},
+            fps=self.report['fps'],
+            dataset_release_id=self.release['id'],
+            dataset_release_sha256=self.release['release_sha256'],
+            dataset_sha256=self.release['dataset_sha256'],
+            splits=self.splits,
+            environment_state_source=self.env_state_source,
+            diagnostic_only=self.diagnostic_only,
+            training_only_normalization=True,
+            input_schema=dict(
+                state_dimension=self.state_dimension,
+                env_dimension=self.env_dimension,
+                cameras=list(self.camera_names),
+            ),
+            output_schema=dict(action_names=self.robot['action_names'], action_dimension=self.action_dimension),
+            verified_bundle_files=self.verified_files,
+            robot_contract=self.robot,
+        )
+        if self.image_shape is not None:
+            data['image_shape'] = list(self.image_shape)
+        if self.sampling_scope is not None:
+            data['sampling_scope'] = copy.deepcopy(self.sampling_scope)
+        return data
+
+
 def training_parameters(parameters):
     """Validate before loading data or allocating a model; never coerce booleans."""
     value=dict(parameters)
@@ -152,6 +403,8 @@ def training_parameters(parameters):
             raise ValueError(f'Invalid {name}')
     if value['weight_decay']<0:raise ValueError('weight_decay must be nonnegative')
     if type(value.setdefault('random_backbone',False)) is not bool:raise ValueError('random_backbone must be boolean')
+    if type(value.setdefault('allow_unreleased_v3',False)) is not bool:raise ValueError('allow_unreleased_v3 must be boolean')
+    if type(value.setdefault('preverified_by_rust',False)) is not bool:raise ValueError('preverified_by_rust must be boolean')
     checkpoint=value.get('checkpoint');mode=value.get('resume_mode')
     if checkpoint:
         if mode!='full':raise ValueError('Select resume_mode=full explicitly with the complete checkpoint directory')
@@ -225,20 +478,43 @@ def learn(config):
     from lerobot.policies.act.configuration_act import ACTConfig
     from lerobot.policies.act.modeling_act import ACTPolicy
     from machine_telemetry import machine_telemetry
-    output=Path(config['output']).resolve();parameters=training_parameters(config['parameters'])
+    output=io_path(Path(config['output']).resolve());parameters=training_parameters(config['parameters'])
     if (output/'experiment.json').exists() or (output/'policy').exists():raise ValueError('Training output already contains run evidence; choose a new job')
     torch=torch_setup(parameters['seed'],parameters['threads'])
     device=resolve_device(torch,parameters.get('device','auto'));steps=parameters['steps'];chunk=parameters['chunk_size']
     progress=ProgressWriter(output)
     telemetry=dict(parameters,output=str(output),kind='studio_act_train',device=device)
     with machine_telemetry(telemetry):
-        dataset=BundleDataset(config['bundle'],release_id=parameters.get('release_id'),cancelled=lambda:(output/'cancel').exists())
+        bundle_path=io_path(Path(config['bundle']).resolve())
+        is_v3=(bundle_path/'meta'/'info.json').is_file() and not (bundle_path/'training-spec.json').is_file()
+        if is_v3:
+            dataset=LeRobotV3Dataset(
+                bundle_path,
+                release_id=parameters.get('release_id'),
+                cancelled=lambda:(output/'cancel').exists(),
+                skip_manifest_rehash=parameters['preverified_by_rust'],
+            )
+            if not dataset.report.get('release_manifest_verified') and parameters.get('allow_unreleased_v3') is not True:
+                raise ValueError('LeRobot v3 training requires a verified dorobot_release_manifest.json (pass allow_unreleased_v3=true to override)')
+        else:
+            dataset=BundleDataset(config['bundle'],release_id=parameters.get('release_id'),cancelled=lambda:(output/'cancel').exists())
         manifest=dataset.manifest();manifest['training_recipe']=training_recipe(parameters)
         checkpoint=None;source=None
         if parameters.get('checkpoint'):
             checkpoint,source=resume_contract(parameters['checkpoint'],manifest,dataset.stats,parameters['batch_size'])
         features={'observation.state':PolicyFeature(type=FeatureType.STATE,shape=(dataset.state_dimension,))}
-        features.update({f'observation.images.camera{i+1}':PolicyFeature(type=FeatureType.VISUAL,shape=(3,480,640)) for i in range(len(dataset.camera_names))})
+        if dataset.camera_names:
+            per_cam_shapes = getattr(dataset, 'camera_shapes', {}) or {}
+            fallback_shape = tuple(getattr(dataset, 'image_shape', [3, 480, 640]))
+            features.update({
+                f'observation.images.camera{i+1}': PolicyFeature(
+                    type=FeatureType.VISUAL,
+                    shape=tuple(per_cam_shapes.get(cam_key, fallback_shape)),
+                )
+                for i, cam_key in enumerate(dataset.camera_names)
+            })
+        if getattr(dataset,'has_env_state',False):
+            features['observation.environment_state']=PolicyFeature(type=FeatureType.ENV,shape=(dataset.env_dimension,))
         outputs={'action':PolicyFeature(type=FeatureType.ACTION,shape=(len(dataset.robot['action_names']),))}
         if checkpoint:
             saved=PreTrainedConfig.from_pretrained(checkpoint)
@@ -252,9 +528,14 @@ def learn(config):
             saved.device=device;saved.pretrained_backbone_weights=None
             manifest['initialization']=source['initialization']
         else:
-            manifest['initialization']=initialization(parameters)
+            if not dataset.camera_names:
+                manifest['initialization']=dict(backbone='none_state_only',backbone_sha256=None,transformer='fresh random seed '+str(parameters['seed']))
+                backbone_weights=None
+            else:
+                manifest['initialization']=initialization(parameters)
+                backbone_weights=None if parameters['random_backbone'] else 'ResNet18_Weights.IMAGENET1K_V1'
             saved=ACTConfig(device=device,input_features=features,output_features=outputs,chunk_size=chunk,
-                n_action_steps=parameters['n_action_steps'],pretrained_backbone_weights=None if parameters['random_backbone'] else 'ResNet18_Weights.IMAGENET1K_V1',
+                n_action_steps=parameters['n_action_steps'],pretrained_backbone_weights=backbone_weights,
                 optimizer_lr=parameters['learning_rate'],optimizer_lr_backbone=parameters['backbone_learning_rate'],optimizer_weight_decay=parameters['weight_decay'])
         policy=ACTPolicy(saved).to(device)
         if checkpoint:
@@ -321,9 +602,10 @@ def learn(config):
                     grad=torch.nn.utils.clip_grad_norm_(policy.parameters(),10.)
                     if not torch.isfinite(grad):raise RuntimeError('ACT gradient became nonfinite')
                     optimizer.step();completed=step;last_loss=sums['loss']
-                    row=dict(step=step,training_step=source_step+completed,gradient_norm=float(grad),seconds=time.monotonic()-tick,**sums)
+                    cur_lr=float(optimizer.param_groups[0]['lr']) if getattr(optimizer,'param_groups',None) else float(parameters['learning_rate'])
+                    row=dict(step=step,training_step=source_step+completed,gradient_norm=float(grad),seconds=time.monotonic()-tick,lr=cur_lr,**sums)
                     stream.write(json.dumps(row,allow_nan=False)+'\n');stream.flush()
-                    progress.write(dict(phase='training',step=step,total=steps,**sums))
+                    progress.write(dict(phase='training',step=step,total=steps,lr=cur_lr,**sums))
             cancelled=cancelled or (output/'cancel').exists()
             destination=output/'policy';checkpoint_save(destination)
             return summary('cancelled' if cancelled else 'completed',destination)
@@ -426,7 +708,10 @@ def run_training(bundle,output,parameters,progress,cancel):
             if process.poll() is None:
                 (output/'cancel').touch(exist_ok=True)
                 try:process.wait(timeout=15)
-                except subprocess.TimeoutExpired:process.terminate();process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.terminate()
+                    try:process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:process.kill();process.wait(timeout=2)
 
 
 def run_original_training(bundle,output,parameters,progress,cancel):
@@ -459,7 +744,10 @@ def run_original_training(bundle,output,parameters,progress,cancel):
             if process.poll() is None:
                 if output.is_dir():(output/'cancel').touch(exist_ok=True)
                 try:process.wait(timeout=15)
-                except subprocess.TimeoutExpired:process.terminate();process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.terminate()
+                    try:process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:process.kill();process.wait(timeout=2)
 
 
 if __name__=='__main__':

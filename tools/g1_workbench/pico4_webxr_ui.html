@@ -1,0 +1,649 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>DoRobot PICO 4 Ultra WebXR</title>
+<style>
+  :root {
+    --bg: #05070b;
+    --panel: #0e141f;
+    --border: #23324a;
+    --text: #eef2f7;
+    --muted: #93a4bd;
+    --green: #78e15f;
+    --amber: #ffbe46;
+    --red: #ff5555;
+    --cyan: #38bdf8;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    min-height: 100vh;
+  }
+  .wrap {
+    max-width: 1368px;
+    margin: 0 auto;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 12px;
+  }
+  .title { font-weight: 700; font-size: 15px; letter-spacing: 0.2px; }
+  .pills { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .pill {
+    padding: 2px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: #0a0f18;
+    font: 600 11.5px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .pill.ok { border-color: var(--green); color: var(--green); }
+  .pill.warn { border-color: var(--amber); color: var(--amber); }
+  .pill.err { border-color: var(--red); color: var(--red); }
+  .visor-box {
+    width: 100%;
+    background: #000000;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #lobbyCanvas {
+    display: block;
+    width: 100%;
+    max-width: 1344px;
+    height: auto;
+    aspect-ratio: 1344 / 480;
+    background: #000000;
+  }
+  body.fs-2d .topbar, body.fs-2d .controls, body.fs-2d .legend { display: none; }
+  body.fs-2d .wrap { padding: 0; max-width: none; justify-content: center; min-height: 100vh; }
+  body.fs-2d .visor-box { border: none; border-radius: 0; }
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+  }
+  button {
+    appearance: none;
+    border-radius: 8px;
+    padding: 10px 18px;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+    border: 1px solid var(--border);
+    background: #141e2e;
+    color: var(--text);
+  }
+  button.vr-btn {
+    border-color: var(--green);
+    background: #14532d;
+    color: #f0fdf4;
+    font-size: 15px;
+    padding: 12px 24px;
+  }
+  button.vr-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+  .xr-msg {
+    color: var(--amber);
+    font-size: 12.5px;
+    flex: 1;
+    min-width: 240px;
+  }
+  .legend {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 12px;
+    font-size: 12.5px;
+    color: var(--muted);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  .legend b { color: var(--text); }
+  #xrCanvas { display: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="title">DoRobot PICO 4 Ultra WebXR · 1344×480 三视角直连服务</div>
+    <div class="pills">
+      <span class="pill" id="pillWs">WSS: 连接中</span>
+      <span class="pill" id="pillEngine">DSIM: —</span>
+      <span class="pill" id="pillState">REC: — / GATE: —</span>
+      <span class="pill" id="pillFps">0.0 FPS</span>
+      <span class="pill" id="pillXr">XR: 检测中</span>
+    </div>
+  </div>
+
+  <div class="visor-box">
+    <canvas id="lobbyCanvas" width="1344" height="480"></canvas>
+  </div>
+
+  <div class="controls">
+    <button class="vr-btn" id="btnEnterVr" disabled>进入 VR (Enter VR · PICO 4 / Quest 3)</button>
+    <button id="btnFullscreen2d">2D 纯头显全屏 (F)</button>
+    <span class="xr-msg" id="xrMessage">正在连接 WSS 实时视频流...</span>
+  </div>
+
+  <div class="legend">
+    <span><b>左 / 右 Grip</b> 握持使能（松手即停）</span>
+    <span><b>左 / 右 Trigger</b> 夹爪（需按住同侧 Grip）</span>
+    <span><b>右 A（短按）</b> 开始 / 停止 / 采纳回 Home 待发</span>
+    <span><b>右 B（长按 1s）</b> 审核丢弃并回 Home 待发</span>
+    <span><b>左 X</b> 急停 E-STOP</span>
+    <span><b>左 Y（短按）</b> 录制中标步 / 待发时重定 10cm 基准</span>
+  </div>
+</div>
+<canvas id="xrCanvas"></canvas>
+
+<script>
+(() => {
+  'use strict';
+
+  const lobbyCanvas = document.getElementById('lobbyCanvas');
+  const lobbyCtx = lobbyCanvas.getContext('2d');
+  const xrCanvas = document.getElementById('xrCanvas');
+  const btnEnterVr = document.getElementById('btnEnterVr');
+  const btnFullscreen2d = document.getElementById('btnFullscreen2d');
+  const pillWs = document.getElementById('pillWs');
+  const pillEngine = document.getElementById('pillEngine');
+  const pillState = document.getElementById('pillState');
+  const pillFps = document.getElementById('pillFps');
+  const pillXr = document.getElementById('pillXr');
+  const xrMessage = document.getElementById('xrMessage');
+
+  // Always connect to same-origin WSS endpoint with the caller-supplied pairing token.
+  const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const urlToken = new URLSearchParams(location.search).get('token') || '';
+  const WS_URL = `${wsProto}//${location.host}/ws?token=${encodeURIComponent(urlToken)}`;
+
+  let ws = null;
+  let reconnectTimer = null;
+  let wsConnected = false;
+  let framesReceived = 0;
+  let fpsWindowCount = 0;
+  let fpsWindowStart = performance.now();
+  let lastFrameWidth = 0;
+  let lastFrameHeight = 0;
+  let lastStatus = null;
+  let decodingFrame = false;
+  let pendingBlob = null;
+  let latestBitmap = null;
+  let textureDirty = false;
+  let xrSupported = false;
+  let xrSession = null;
+  let xrRefSpace = null;
+  let gl = null;
+  let xrProgram = null;
+  let xrTex = null;
+  let xrVao = null;
+  let lastXrSendMs = 0;
+  let lastBtnSig = '';
+  let lastHaptic = null;
+  let hapticsReceived = 0;
+
+  window.__pico4Debug = {
+    get wsConnected() { return wsConnected; },
+    get framesReceived() { return framesReceived; },
+    get lastFrameWidth() { return lastFrameWidth; },
+    get lastFrameHeight() { return lastFrameHeight; },
+    get xrSupported() { return xrSupported; },
+    get inVr() { return Boolean(xrSession); },
+    get lastStatus() { return lastStatus; },
+    get lastHaptic() { return lastHaptic; },
+    get hapticsReceived() { return hapticsReceived; },
+  };
+
+  function drawLobbyPlaceholder(text) {
+    lobbyCtx.fillStyle = '#000000';
+    lobbyCtx.fillRect(0, 0, lobbyCanvas.width, lobbyCanvas.height);
+    lobbyCtx.fillStyle = '#ffbe46';
+    lobbyCtx.font = 'bold 26px ui-monospace, SFMono-Regular, Consolas, monospace';
+    lobbyCtx.textAlign = 'center';
+    lobbyCtx.fillText(text, lobbyCanvas.width / 2, lobbyCanvas.height / 2);
+    lobbyCtx.textAlign = 'left';
+  }
+  drawLobbyPlaceholder('WAITING FOR WSS 1344x480 TRIPLE-VIEW...');
+
+  function setPill(el, text, cls) {
+    el.textContent = text;
+    el.className = cls ? `pill ${cls}` : 'pill';
+  }
+
+  function decodeNextBlob() {
+    if (decodingFrame || !pendingBlob) return;
+    const blob = pendingBlob;
+    pendingBlob = null;
+    decodingFrame = true;
+    createImageBitmap(blob).then((bmp) => {
+      const prev = latestBitmap;
+      latestBitmap = bmp;
+      textureDirty = true;
+      lastFrameWidth = bmp.width;
+      lastFrameHeight = bmp.height;
+      lobbyCtx.drawImage(bmp, 0, 0, lobbyCanvas.width, lobbyCanvas.height);
+      if (prev && typeof prev.close === 'function') {
+        try { prev.close(); } catch (_) {}
+      }
+    }).catch(() => {}).finally(() => {
+      decodingFrame = false;
+      if (pendingBlob) decodeNextBlob();
+    });
+  }
+
+  function pulseControllerSide(src, spec) {
+    if (!spec || !src || !src.gamepad) return;
+    const intensity = Math.max(0, Math.min(1, Number(spec.intensity) || 0));
+    const durationMs = Math.max(1, Math.min(500, Math.round(Number(spec.duration_ms) || 0)));
+    if (intensity <= 0 || durationMs <= 0) return;
+    try {
+      const actuators = src.gamepad.hapticActuators;
+      if (actuators && actuators.length > 0 && typeof actuators[0].pulse === 'function') {
+        const res = actuators[0].pulse(intensity, durationMs);
+        if (res && typeof res.catch === 'function') res.catch(() => {});
+        return;
+      }
+      const vib = src.gamepad.vibrationActuator;
+      if (vib && typeof vib.playEffect === 'function') {
+        const res = vib.playEffect('dual-rumble', {
+          startDelay: 0,
+          duration: durationMs,
+          weakMagnitude: intensity,
+          strongMagnitude: intensity,
+        });
+        if (res && typeof res.catch === 'function') res.catch(() => {});
+      }
+    } catch (_) {}
+  }
+
+  function triggerControllerHaptics(msg) {
+    lastHaptic = msg;
+    hapticsReceived += 1;
+    if (!xrSession || !xrSession.inputSources) return;
+    for (const src of xrSession.inputSources) {
+      if (src.handedness === 'left' && msg.left) pulseControllerSide(src, msg.left);
+      else if (src.handedness === 'right' && msg.right) pulseControllerSide(src, msg.right);
+    }
+  }
+
+  function quatHorizontalYaw(qx, qy, qz, qw) {
+    const norm = Math.hypot(qx, qy, qz, qw);
+    if (!Number.isFinite(norm) || norm < 1e-6) return 0;
+    const x = qx / norm, y = qy / norm, z = qz / norm, w = qw / norm;
+    const fx = -2 * (x * z + w * y);
+    const fz = 2 * (x * x + y * y) - 1;
+    if (fx * fx + fz * fz > 1e-6) return Math.atan2(-fx, -fz);
+    const rx = 1 - 2 * (y * y + z * z);
+    const rz = 2 * (x * z - w * y);
+    return Math.atan2(-rz, rx);
+  }
+
+  function handleStatus(msg) {
+    lastStatus = msg;
+    const eng = msg.dsim_backend_id || 'none';
+    setPill(pillEngine, `DSIM: ${eng}`, eng !== 'none' ? 'ok' : 'warn');
+    const rec = msg.rec_state || 'IDLE';
+    const gate = msg.gate_state || 'IDLE';
+    const cls = (rec === 'RECORDING' || gate === 'ESTOPPED') ? 'err' : (gate === 'TELEOP' ? 'ok' : 'warn');
+    setPill(pillState, `REC: ${rec} / GATE: ${gate}`, cls);
+    if (!xrSession && msg.headline) {
+      xrMessage.textContent = `当前引导：${msg.headline}`;
+    }
+  }
+
+  function connectWs() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    setPill(pillWs, 'WSS: 连接中', 'warn');
+    try {
+      ws = new WebSocket(WS_URL);
+    } catch (e) {
+      setPill(pillWs, 'WSS: 失败', 'err');
+      scheduleReconnect();
+      return;
+    }
+    ws.binaryType = 'blob';
+    ws.onopen = () => {
+      wsConnected = true;
+      setPill(pillWs, 'WSS: 已连接', 'ok');
+      try {
+        ws.send(JSON.stringify({
+          type: 'hello',
+          client: /PicoBrowser|PICO/i.test(navigator.userAgent) ? 'PICO 4 Ultra' : (/Quest/i.test(navigator.userAgent) ? 'Quest 3' : 'Browser'),
+          xr_supported: xrSupported,
+        }));
+      } catch (_) {}
+    };
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === 'string') {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg && msg.type === 'status') handleStatus(msg);
+          if (msg && msg.type === 'haptic') triggerControllerHaptics(msg);
+          if (msg && msg.type === 'alert') {
+            xrMessage.textContent = `⚠ ${msg.message || ''}`;
+            setPill(pillState, msg.level === 'error' ? 'SAFETY ALERT' : 'WARN', msg.level === 'error' ? 'err' : 'warn');
+          }
+        } catch (_) {}
+        return;
+      }
+      framesReceived += 1;
+      fpsWindowCount += 1;
+      const now = performance.now();
+      if (now - fpsWindowStart >= 1000) {
+        const fps = (fpsWindowCount * 1000) / (now - fpsWindowStart);
+        setPill(pillFps, `${fps.toFixed(1)} FPS`, fps >= 8 ? 'ok' : 'warn');
+        fpsWindowCount = 0;
+        fpsWindowStart = now;
+      }
+      pendingBlob = ev.data;
+      decodeNextBlob();
+    };
+    ws.onclose = () => {
+      wsConnected = false;
+      setPill(pillWs, 'WSS: 重连中', 'err');
+      scheduleReconnect();
+    };
+    ws.onerror = () => {
+      wsConnected = false;
+    };
+  }
+
+  function scheduleReconnect() {
+    if (reconnectTimer) return;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connectWs();
+    }, 1000);
+  }
+
+  function sendJson(obj) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    try { ws.send(JSON.stringify(obj)); } catch (_) {}
+  }
+
+  async function detectXr() {
+    if (!navigator.xr || typeof navigator.xr.isSessionSupported !== 'function') {
+      xrSupported = false;
+      setPill(pillXr, 'XR: 浏览器无 WebXR', 'warn');
+      btnEnterVr.disabled = true;
+      xrMessage.textContent = '当前浏览器不支持 WebXR（请在 PICO 4 Ultra / Quest 3 头显浏览器内打开此 HTTPS 链接）；PC 可按 F 全屏查看纯头显画面。';
+      return;
+    }
+    try {
+      xrSupported = await navigator.xr.isSessionSupported('immersive-vr');
+    } catch (_) {
+      xrSupported = false;
+    }
+    if (xrSupported) {
+      setPill(pillXr, 'XR: 支持 immersive-vr', 'ok');
+      btnEnterVr.disabled = false;
+      xrMessage.textContent = '已检测到 WebXR 头显环境：点击「进入 VR」进入 1344×480 三视角遥操。';
+    } else {
+      setPill(pillXr, 'XR: 无可用头显', 'warn');
+      btnEnterVr.disabled = true;
+      xrMessage.textContent = '未检测到 immersive-vr 设备；PC 可按 F 全屏查看实时 WSS 画面。';
+    }
+  }
+
+  // Minimal WebGL2 shader helpers for the floating 1344x480 triple-view quad
+  function compileShader(context, type, src) {
+    const sh = context.createShader(type);
+    context.shaderSource(sh, src);
+    context.compileShader(sh);
+    if (!context.getShaderParameter(sh, context.COMPILE_STATUS)) {
+      throw new Error(context.getShaderInfoLog(sh) || 'shader compile error');
+    }
+    return sh;
+  }
+
+  function mat4Mul(a, b) {
+    const out = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        out[c * 4 + r] =
+          a[0 * 4 + r] * b[c * 4 + 0] +
+          a[1 * 4 + r] * b[c * 4 + 1] +
+          a[2 * 4 + r] * b[c * 4 + 2] +
+          a[3 * 4 + r] * b[c * 4 + 3];
+      }
+    }
+    return out;
+  }
+
+  function mat4FromQuatPos(q, p) {
+    const [x, y, z, w] = q;
+    const x2 = x + x, y2 = y + y, z2 = z + z;
+    const xx = x * x2, xy = x * y2, xz = x * z2;
+    const yy = y * y2, yz = y * z2, zz = z * z2;
+    const wx = w * x2, wy = w * y2, wz = w * z2;
+    return new Float32Array([
+      1 - (yy + zz), xy + wz, xz - wy, 0,
+      xy - wz, 1 - (xx + zz), yz + wx, 0,
+      xz + wy, yz - wx, 1 - (xx + yy), 0,
+      p[0], p[1], p[2], 1,
+    ]);
+  }
+
+  function initXrGl() {
+    gl = xrCanvas.getContext('webgl2', { xrCompatible: true, antialias: true, alpha: false });
+    if (!gl) throw new Error('WebGL2 unavailable');
+    const vs = compileShader(gl, gl.VERTEX_SHADER, `#version 300 es
+      in vec3 aPos;
+      in vec2 aUv;
+      uniform mat4 uMvp;
+      out vec2 vUv;
+      void main() {
+        gl_Position = uMvp * vec4(aPos, 1.0);
+        vUv = aUv;
+      }`);
+    const fs = compileShader(gl, gl.FRAGMENT_SHADER, `#version 300 es
+      precision mediump float;
+      in vec2 vUv;
+      uniform sampler2D uTex;
+      out vec4 fragColor;
+      void main() {
+        fragColor = texture(uTex, vUv);
+      }`);
+    xrProgram = gl.createProgram();
+    gl.attachShader(xrProgram, vs);
+    gl.attachShader(xrProgram, fs);
+    gl.linkProgram(xrProgram);
+    if (!gl.getProgramParameter(xrProgram, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(xrProgram) || 'program link error');
+    }
+
+    // Head-locked visor plane: width 2.10 m, height 0.75 m (exact 1344:480 aspect) at z = -1.75 m
+    const hw = 1.05, hh = 0.375, z = -1.75;
+    const verts = new Float32Array([
+      -hw, -hh, z,  0.0, 1.0,
+       hw, -hh, z,  1.0, 1.0,
+       hw,  hh, z,  1.0, 0.0,
+      -hw, -hh, z,  0.0, 1.0,
+       hw,  hh, z,  1.0, 0.0,
+      -hw,  hh, z,  0.0, 0.0,
+    ]);
+    xrVao = gl.createVertexArray();
+    gl.bindVertexArray(xrVao);
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+    const posLoc = gl.getAttribLocation(xrProgram, 'aPos');
+    const uvLoc = gl.getAttribLocation(xrProgram, 'aUv');
+    gl.enableVertexAttribArray(posLoc);
+    gl.vertexAttribPointer(posLoc, 3, gl.FLOAT, false, 20, 0);
+    gl.enableVertexAttribArray(uvLoc);
+    gl.vertexAttribPointer(uvLoc, 2, gl.FLOAT, false, 20, 12);
+    gl.bindVertexArray(null);
+
+    xrTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, xrTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const black = new Uint8Array([0, 0, 0, 255]);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, black);
+  }
+
+  function readController(src, frame, refSpace) {
+    const space = src.gripSpace || src.targetRaySpace;
+    const pose = space ? frame.getPose(space, refSpace) : null;
+    const btns = (src.gamepad && src.gamepad.buttons) || [];
+    const val = (i) => (btns[i] && typeof btns[i].value === 'number') ? btns[i].value : 0;
+    const pressed = (i) => Boolean(btns[i] && btns[i].pressed);
+    return {
+      pos: pose ? [pose.transform.position.x, pose.transform.position.y, pose.transform.position.z] : null,
+      quat: pose ? [
+        pose.transform.orientation.x,
+        pose.transform.orientation.y,
+        pose.transform.orientation.z,
+        pose.transform.orientation.w,
+      ] : null,
+      trigger: val(0),
+      grip: val(1),
+      thumbstick: pressed(3),
+      a: pressed(4),
+      b: pressed(5),
+    };
+  }
+
+  function onXrFrame(nowMs, frame) {
+    if (!xrSession) return;
+    xrSession.requestAnimationFrame(onXrFrame);
+
+    const viewerPose = frame.getViewerPose(xrRefSpace);
+    const glLayer = xrSession.renderState.baseLayer;
+    if (viewerPose && glLayer) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, glLayer.framebuffer);
+      gl.clearColor(0.0, 0.0, 0.0, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+      gl.useProgram(xrProgram);
+      gl.bindTexture(gl.TEXTURE_2D, xrTex);
+      if (textureDirty && latestBitmap) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, latestBitmap);
+        textureDirty = false;
+      }
+      const t = viewerPose.transform;
+      const headModel = mat4FromQuatPos(
+        [t.orientation.x, t.orientation.y, t.orientation.z, t.orientation.w],
+        [t.position.x, t.position.y, t.position.z]
+      );
+      const uMvp = gl.getUniformLocation(xrProgram, 'uMvp');
+      gl.bindVertexArray(xrVao);
+      for (const view of viewerPose.views) {
+        const vp = glLayer.getViewport(view);
+        gl.viewport(vp.x, vp.y, vp.width, vp.height);
+        const mvp = mat4Mul(view.projectionMatrix, mat4Mul(view.transform.inverse.matrix, headModel));
+        gl.uniformMatrix4fv(uMvp, false, mvp);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
+      gl.bindVertexArray(null);
+    }
+
+    let left = null;
+    let right = null;
+    for (const src of xrSession.inputSources) {
+      if (src.handedness === 'left') left = readController(src, frame, xrRefSpace);
+      else if (src.handedness === 'right') right = readController(src, frame, xrRefSpace);
+    }
+    const sig = JSON.stringify([
+      left ? [left.grip > 0.1, left.grip > 0.5, left.trigger > 0.1, left.a, left.b, left.thumbstick] : null,
+      right ? [right.grip > 0.1, right.grip > 0.5, right.trigger > 0.1, right.a, right.b, right.thumbstick] : null,
+    ]);
+    // Throttle pose stream to ~40 Hz, but flush button transitions immediately for zero-latency E-STOP.
+    if (sig !== lastBtnSig || nowMs - lastXrSendMs >= 25) {
+      lastBtnSig = sig;
+      lastXrSendMs = nowMs;
+      const vt = viewerPose ? viewerPose.transform : null;
+      sendJson({
+        type: 'xr_frame',
+        ts_ms: Date.now(),
+        head: vt ? {
+          pos: [vt.position.x, vt.position.y, vt.position.z],
+          quat: [vt.orientation.x, vt.orientation.y, vt.orientation.z, vt.orientation.w],
+          yaw: quatHorizontalYaw(vt.orientation.x, vt.orientation.y, vt.orientation.z, vt.orientation.w),
+        } : null,
+        left,
+        right,
+      });
+    }
+  }
+
+  async function enterVr() {
+    if (!xrSupported || xrSession) return;
+    try {
+      initXrGl();
+      const session = await navigator.xr.requestSession('immersive-vr', {
+        optionalFeatures: ['local-floor', 'bounded-floor'],
+      });
+      xrSession = session;
+      session.addEventListener('end', () => {
+        xrSession = null;
+        xrRefSpace = null;
+        lastBtnSig = '';
+        sendJson({ type: 'vr_session_end' });
+        setPill(pillXr, 'XR: 支持 immersive-vr', 'ok');
+        xrMessage.textContent = '已退出 VR，点击「进入 VR」可重新进入。';
+      });
+      const layer = new XRWebGLLayer(session, gl);
+      session.updateRenderState({ baseLayer: layer });
+      xrRefSpace = await session.requestReferenceSpace('local-floor').catch(
+        () => session.requestReferenceSpace('local')
+      );
+      setPill(pillXr, 'XR: VR 会话运行中', 'ok');
+      sendJson({
+        type: 'vr_session_start',
+        client: /PicoBrowser|PICO/i.test(navigator.userAgent) ? 'PICO 4 Ultra' : 'WebXR Headset',
+      });
+      session.requestAnimationFrame(onXrFrame);
+    } catch (e) {
+      xrMessage.textContent = `进入 VR 失败：${e.message || e}`;
+      setPill(pillXr, 'XR: 进入失败', 'err');
+    }
+  }
+
+  btnEnterVr.addEventListener('click', enterVr);
+  btnFullscreen2d.addEventListener('click', () => document.body.classList.toggle('fs-2d'));
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key && ev.key.toLowerCase() === 'f') {
+      document.body.classList.toggle('fs-2d');
+    }
+  });
+
+  detectXr();
+  connectWs();
+})();
+</script>
+</body>
+</html>

@@ -141,6 +141,123 @@ class StudioDatasetPipeline(unittest.TestCase):
                     prepare_training_bundle(self.record, job)
             self.assertFalse((job / 'bundle').exists())
 
+    def test_checkpoint_sha256_golden_vector_and_skip_manifest_rehash(self):
+        from studio_edge_export import compute_checkpoint_sha256
+        from studio_dataset_pipeline import inspect_lerobot_v3_dataset
+
+        ckpt = self.fixture.base / 'golden-ckpt'
+        ckpt.mkdir(parents=True, exist_ok=True)
+        (ckpt / 'model.safetensors').write_bytes(b'fake-weights-123')
+        (ckpt / 'config.json').write_bytes(b'{"type":"act"}')
+        (ckpt / 'act-contract.json').write_bytes(b'{"dataset_release_sha256":"0000"}')
+        self.assertEqual(
+            compute_checkpoint_sha256(ckpt),
+            '32ede17426a2e1e63c57ab7533de242d2c8bd8e63513085fceeea8909373e8cb',
+        )
+
+        # P1-6: Incomplete weightless checkpoint missing model.safetensors MUST fail.
+        partial_ckpt = self.fixture.base / 'partial-ckpt'
+        partial_ckpt.mkdir(parents=True, exist_ok=True)
+        (partial_ckpt / 'act-contract.json').write_bytes(b'{}')
+        with self.assertRaises(RuntimeError):
+            compute_checkpoint_sha256(partial_ckpt)
+
+        # Verify skip_manifest_rehash=True skips PNG re-hash yet catches tampered metadata/parquet digests.
+        import hashlib, json, pyarrow as pa, pyarrow.parquet as pq
+        def _fsha(path):
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+        ds = self.fixture.base / 'v3-skip-rehash'
+        (ds / 'meta' / 'episodes' / 'chunk-000').mkdir(parents=True, exist_ok=True)
+        (ds / 'data' / 'chunk-000').mkdir(parents=True, exist_ok=True)
+        (ds / 'images' / 'head').mkdir(parents=True, exist_ok=True)
+        (ds / 'meta' / 'info.json').write_text(
+            json.dumps({
+                'codebase_version': 'v3.0',
+                'robot_type': 'unitree_g1_23dof_dex1',
+                'fps': 20.0,
+                'total_episodes': 1,
+                'total_frames': 1,
+                'features': {
+                    'observation.state': {'dtype': 'float32', 'shape': [2]},
+                    'action': {'dtype': 'float32', 'shape': [2]},
+                },
+            }),
+            encoding='utf-8',
+        )
+        pq.write_table(pa.table({'task': ['pick']}), ds / 'meta' / 'tasks.parquet')
+        pq.write_table(
+            pa.table({'episode_index': [0], 'length': [1]}),
+            ds / 'meta' / 'episodes' / 'chunk-000' / 'file-000.parquet',
+        )
+        pq.write_table(
+            pa.table({
+                'episode_index': [0],
+                'frame_index': [0],
+                'observation.state': [[0.1, 0.2]],
+                'action': [[0.3, 0.4]],
+            }),
+            ds / 'data' / 'chunk-000' / 'file-000.parquet',
+        )
+        (ds / 'images' / 'head' / 'ep0_0.png').write_bytes(b'\x89PNG\r\n\x1a\nstub')
+        good_files = {
+            'meta/info.json': _fsha(ds / 'meta' / 'info.json'),
+            'meta/tasks.parquet': _fsha(ds / 'meta' / 'tasks.parquet'),
+            'meta/episodes/chunk-000/file-000.parquet': _fsha(ds / 'meta' / 'episodes' / 'chunk-000' / 'file-000.parquet'),
+            'data/chunk-000/file-000.parquet': _fsha(ds / 'data' / 'chunk-000' / 'file-000.parquet'),
+            'images/head/ep0_0.png': 'e' * 64,
+        }
+        manifest = {
+            'schema_version': 'dorobot.closed_loop.release/v1',
+            'release_id': 'rel-skip-test',
+            'profile_id': 'unitree_g1_23dof_dex1',
+            'provenance': 'sim',
+            'format': 'lerobot_v3',
+            'bundle_sha256': 'a' * 64,
+            'qa': {
+                'drop_rate_pct': 0.0,
+                'total_frames': 1,
+                'dropped_frames': 0,
+                'missing_camera_frames': 0,
+                'actual_hz': 20.0,
+                'target_hz': 20.0,
+            },
+            'files': good_files,
+        }
+        (ds / 'dorobot_release_manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        report = inspect_lerobot_v3_dataset(ds, skip_manifest_rehash=True)
+        self.assertTrue(report['release_manifest_verified'])
+        self.assertEqual(report['dataset_release_sha256'], 'a' * 64)
+        with self.assertRaises(ValueError):
+            inspect_lerobot_v3_dataset(ds, skip_manifest_rehash=False)
+
+        # P1-7: Tampering already-hashed meta/info.json MUST fail even with skip_manifest_rehash=True.
+        bad_manifest = dict(manifest)
+        bad_files = dict(good_files)
+        bad_files['meta/info.json'] = hashlib.sha256(b'stale').hexdigest()
+        bad_manifest['files'] = bad_files
+        (ds / 'dorobot_release_manifest.json').write_text(json.dumps(bad_manifest), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+            inspect_lerobot_v3_dataset(ds, skip_manifest_rehash=True)
+
+        # P1-7 & P1-9: train_worker respects preverified_by_rust=False and arms process-group force-exit once.
+        import train_worker
+        from unittest.mock import patch as _patch
+        with _patch('studio_training.run_training', side_effect=InterruptedError('stop')) as mock_run:
+            cfg = self.fixture.base / 'tw-cfg.json'
+            cfg.write_text(
+                json.dumps({
+                    'job_id': 'j-tw',
+                    'dataset_release_sha256': 'a' * 64,
+                    'dataset_path': str(ds),
+                    'output_dir': str(self.fixture.base / 'tw-out'),
+                    'parameters': {'provider': 'act', 'steps': 1, 'preverified_by_rust': False},
+                }),
+                encoding='utf-8',
+            )
+            rc = train_worker._run_job(cfg, False)
+            self.assertEqual(rc, 0)
+            self.assertFalse(mock_run.call_args.args[2]['preverified_by_rust'])
+
 
 if __name__ == '__main__':
     unittest.main()
