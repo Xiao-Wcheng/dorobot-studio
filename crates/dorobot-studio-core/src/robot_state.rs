@@ -1050,4 +1050,127 @@ mod tests {
         assert_eq!(msg.gate_state, GateState::Leased);
         assert_eq!(msg.mode, GateMode::default());
     }
+
+    #[test]
+    fn vendor_lowstate_snapshot_parses_g1_lowstate_fsm_bms_and_handles_missing_honestly() {
+        let mut snap = VendorLowStateSnapshot::default();
+        assert_eq!(snap.format_battery_display(false), "— / 未上报");
+        assert_eq!(snap.format_fsm_display(false), "— / 未上报");
+
+        snap.apply_vendor_json(
+            "vendor.unitree.g1.lowstate.v1",
+            &json!({
+                "q": [0.1, -0.2, 0.3],
+                "dq": [0.0, 0.01, -0.02],
+                "motor_temps_c": [34.0, 35.5, 36.0],
+                "bms": { "soc_pct": 82.0, "voltage_v": 51.4, "current_a": -2.3, "temp_c": 29.5 }
+            }),
+        );
+        snap.apply_vendor_json(
+            "vendor.unitree.g1.fsm.v1",
+            &json!({ "fsm_id": 500, "fsm_name": "STANDING" }),
+        );
+        assert_eq!(snap.q.len(), 3);
+        assert!(snap.format_battery_display(false).contains("82%"));
+        assert!(snap.format_battery_display(false).contains("51.4V"));
+        assert!(snap.format_fsm_display(false).contains("STANDING"));
+        assert!(snap.format_fsm_display(false).contains("500"));
+    }
+}
+
+/// Optional vendor telemetry snapshot (`vendor.unitree.g1.lowstate.v1`, `vendor.unitree.g1.fsm.v1`, BMS).
+/// Displays honest `"— / 未上报"` when a vendor driver does not report a field.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VendorLowStateSnapshot {
+    pub q: Vec<f64>,
+    pub dq: Vec<f64>,
+    pub motor_temps_c: Vec<f64>,
+    pub fsm_id: Option<i64>,
+    pub fsm_name: Option<String>,
+    pub bms_soc_pct: Option<f64>,
+    pub bms_voltage_v: Option<f64>,
+    pub bms_current_a: Option<f64>,
+    pub bms_temp_c: Option<f64>,
+}
+
+impl VendorLowStateSnapshot {
+    pub fn apply_vendor_json(&mut self, schema: &str, payload: &Value) {
+        let num_vec = |k: &str| -> Option<Vec<f64>> {
+            payload.get(k)?.as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_f64().filter(|x| x.is_finite()))
+                    .collect()
+            })
+        };
+        if schema == "vendor.unitree.g1.lowstate.v1" || payload.get("q").is_some() {
+            if let Some(q) = num_vec("q") {
+                self.q = q;
+            }
+            if let Some(dq) = num_vec("dq") {
+                self.dq = dq;
+            }
+            if let Some(temps) = num_vec("motor_temps_c").or_else(|| num_vec("motor_temps")) {
+                self.motor_temps_c = temps;
+            }
+        }
+        if schema == "vendor.unitree.g1.fsm.v1" || payload.get("fsm_id").is_some() {
+            if let Some(id) = payload.get("fsm_id").and_then(Value::as_i64) {
+                self.fsm_id = Some(id);
+            }
+            if let Some(name) = payload.get("fsm_name").and_then(Value::as_str) {
+                let t = name.trim();
+                if !t.is_empty() {
+                    self.fsm_name = Some(t.to_string());
+                }
+            }
+        }
+        if let Some(bms) = payload.get("bms").and_then(Value::as_object) {
+            self.bms_soc_pct = bms
+                .get("soc_pct")
+                .or_else(|| bms.get("soc"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .or(self.bms_soc_pct);
+            self.bms_voltage_v = bms
+                .get("voltage_v")
+                .or_else(|| bms.get("voltage"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .or(self.bms_voltage_v);
+            self.bms_current_a = bms
+                .get("current_a")
+                .or_else(|| bms.get("current"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .or(self.bms_current_a);
+            self.bms_temp_c = bms
+                .get("temp_c")
+                .or_else(|| bms.get("temperature"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .or(self.bms_temp_c);
+        }
+    }
+
+    pub fn format_battery_display(&self, en: bool) -> String {
+        match (self.bms_soc_pct, self.bms_voltage_v) {
+            (Some(soc), Some(v)) => format!("{soc:.0}% · {v:.1}V"),
+            (Some(soc), None) => format!("{soc:.0}%"),
+            (None, Some(v)) => format!("{v:.1}V"),
+            (None, None) => {
+                if en { "— / Not reported".into() } else { "— / 未上报".into() }
+            }
+        }
+    }
+
+    pub fn format_fsm_display(&self, en: bool) -> String {
+        match (self.fsm_id, self.fsm_name.as_deref()) {
+            (Some(id), Some(name)) => format!("{name} ({id})"),
+            (Some(id), None) => format!("FSM {id}"),
+            (None, Some(name)) => name.to_string(),
+            (None, None) => {
+                if en { "— / Not reported".into() } else { "— / 未上报".into() }
+            }
+        }
+    }
 }

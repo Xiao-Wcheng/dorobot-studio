@@ -14,8 +14,12 @@ pub use makepad_widgets;
 
 pub mod api;
 pub mod arp_backend;
+pub mod cloud_bridge;
 pub mod collection_task_client;
+pub mod fleet_registry;
 pub mod guided_session;
+pub mod local_cloud_demo_server;
+pub mod real_teleop;
 pub mod data;
 pub mod i18n;
 pub mod live_status;
@@ -26,6 +30,8 @@ pub mod shared;
 pub mod ui;
 pub mod ux_probe;
 pub mod widgets;
+pub mod whole_body;
+pub mod zenoh_discovery;
 
 /// Still here because `ui`'s Play screen draws with it; the rest of the old
 /// viewer's app modules went with its binary.

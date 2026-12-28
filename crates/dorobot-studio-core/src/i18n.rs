@@ -186,6 +186,24 @@ pub fn text(language: Language, source: &str) -> String {
     {
         return format!("{}\n{}", text(language, prefix), text(language, rig_hint));
     }
+    if let Some(rest) = source.strip_prefix("Cannot start the Nano runtime:") {
+        let inner = rest
+            .trim()
+            .trim_end_matches("Check the runtime installation.")
+            .trim()
+            .trim_end_matches('.');
+        if inner.is_empty() {
+            return "无法启动 Nano 运行时（请检查运行时安装）".to_owned();
+        }
+        if inner.contains("No such file or directory")
+            || inner.contains("os error 2")
+            || inner.contains("系统找不到指定的文件")
+            || inner.contains("program not found")
+            || inner.contains("entity not found")
+        {
+            return "无法启动 Nano 运行时：未检测到本机可执行文件（请检查运行时安装）".to_owned();
+        }
+    }
     for (pattern, translated) in patterns() {
         if let Some(values) = parameters(pattern, source) {
             return substitute(translated, &values);
@@ -473,5 +491,19 @@ mod tests {
         let chinese: crate::preferences::Session =
             serde_json::from_str(r#"{"language":"zh-CN"}"#).unwrap();
         assert_eq!(chinese.language, Language::Chinese);
+    }
+
+    #[test]
+    fn nano_missing_binary_os_error_2_localizes_cleanly_in_chinese() {
+        let translated = text(
+            Language::Chinese,
+            "Cannot start the Nano runtime: No such file or directory (os error 2). Check the runtime installation.",
+        );
+        assert_eq!(
+            translated,
+            "无法启动 Nano 运行时：未检测到本机可执行文件（请检查运行时安装）"
+        );
+        assert!(!translated.contains("os error 2"));
+        assert!(!translated.contains("No such file"));
     }
 }

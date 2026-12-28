@@ -1,8 +1,129 @@
 //! Studio-owned simulation workflows. Independent from the original SO-101 backend.
 //! Views only read snapshots and enqueue intents; persistence and workers run off-thread.
 mod service;
+pub mod mjcf_loader;
 pub mod robot_assets;
-pub use robot_assets::{RobotAsset, RobotImportRequest, RobotConfigurationRequest};
+pub use mjcf_loader::RobotModelFormat;
+pub use robot_assets::{
+    load_robot_for_profile_or_asset, resolve_builtin_robot_model, BuiltinRobotModelSpec,
+    RobotAsset, RobotConfigurationRequest, RobotImportRequest,
+};
+pub use service::migrate_and_seed_v2;
+pub use service::seed_default_g1_dex1_resources;
+pub use service::validate_execution_target;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteSimProtocolKind {
+    DsimTcp,
+    SimControlV1,
+}
+
+pub const fn default_nexus_rollout_steps() -> u64 {
+    300
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PolicyExecutionTarget {
+    #[default]
+    LocalWorkbenchSim,
+    RemoteSimProtocol {
+        protocol: RemoteSimProtocolKind,
+        control_endpoint: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_endpoint: Option<String>,
+    },
+    ArpLiveRobot {
+        robot_id: String,
+        arp_ws_url: String,
+        zenoh_endpoint: String,
+        vla_server_url: String,
+        c3_signoff_sha256: String,
+    },
+    NexusRollout {
+        checkpoint: PathBuf,
+        #[serde(default = "default_nexus_rollout_steps")]
+        rollout_steps: u64,
+    },
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    let t = s.trim();
+    t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_loopback_endpoint(raw_url: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw_url) else {
+        return false;
+    };
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let h = host.trim_matches(['[', ']']);
+    h.eq_ignore_ascii_case("localhost") || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+impl PolicyExecutionTarget {
+    pub fn validate_gate_c(&self) -> Result<(), String> {
+        match self {
+            Self::LocalWorkbenchSim => Ok(()),
+            Self::RemoteSimProtocol {
+                control_endpoint, ..
+            } => {
+                if control_endpoint.trim().is_empty() {
+                    return Err("E_EXEC_TARGET_INVALID: control_endpoint must not be empty".into());
+                }
+                Ok(())
+            }
+            Self::ArpLiveRobot {
+                robot_id,
+                arp_ws_url,
+                vla_server_url,
+                c3_signoff_sha256,
+                ..
+            } => {
+                if robot_id.trim().is_empty() {
+                    return Err("E_EXEC_TARGET_INVALID: robot_id must not be empty".into());
+                }
+                if !is_valid_sha256_hex(c3_signoff_sha256) {
+                    return Err(
+                        "E_C3_SIGNOFF_REQUIRED: ArpLiveRobot requires a 64-hex c3_signoff_sha256"
+                            .into(),
+                    );
+                }
+                if arp_ws_url.starts_with("ws://") && !is_loopback_endpoint(arp_ws_url) {
+                    return Err(
+                        "E_GATE_C_INSECURE_ENDPOINT: non-loopback arp_ws_url must use wss://".into(),
+                    );
+                }
+                if vla_server_url.starts_with("http://") && !is_loopback_endpoint(vla_server_url) {
+                    return Err(
+                        "E_GATE_C_INSECURE_ENDPOINT: non-loopback vla_server_url must use https://"
+                            .into(),
+                    );
+                }
+                Ok(())
+            }
+            Self::NexusRollout {
+                checkpoint,
+                rollout_steps,
+            } => {
+                if checkpoint.as_os_str().is_empty()
+                    || checkpoint.to_string_lossy().trim().is_empty()
+                {
+                    return Err(
+                        "WAIT_CHECKPOINT: 请指定有效的 ACT 检查点目录或权重路径".into(),
+                    );
+                }
+                if *rollout_steps == 0 {
+                    return Err("E_INPUT_INVALID: 推理步数须大于 0".into());
+                }
+                Ok(())
+            }
+        }
+    }
+}
 pub use service::validation_context;
 pub use service::RoboticsService;
 pub mod worker;
@@ -27,7 +148,7 @@ impl ResourceRef {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceMeta {
     pub reference: ResourceRef,
     pub name: String,
@@ -77,13 +198,63 @@ pub struct DeviceDefinition {
     pub configuration: Value,
     pub readiness: String,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RobotInitialPose {
+    #[serde(default)]
+    pub position: [f64; 3],
+    #[serde(default)]
+    pub rpy_rad: [f64; 3],
+}
+
+impl RobotInitialPose {
+    /// Intrinsic ZYX Euler `(roll, pitch, yaw)` in radians to quaternion `[x, y, z, w]`.
+    pub fn quat_xyzw_f32(&self) -> [f32; 4] {
+        let (sr, cr) = (self.rpy_rad[0] * 0.5).sin_cos();
+        let (sp, cp) = (self.rpy_rad[1] * 0.5).sin_cos();
+        let (sy, cy) = (self.rpy_rad[2] * 0.5).sin_cos();
+        [
+            (sr * cp * cy - cr * sp * sy) as f32,
+            (cr * sp * cy + sr * cp * sy) as f32,
+            (cr * cp * sy - sr * sp * cy) as f32,
+            (cr * cp * cy + sr * sp * sy) as f32,
+        ]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SimulatorBackend {
+    #[default]
+    Mujoco,
+    DsimIsaac,
+    Nexus,
+}
+
+impl SimulatorBackend {
+    pub const ALL: [Self; 3] = [Self::Mujoco, Self::DsimIsaac, Self::Nexus];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mujoco => "MuJoCo",
+            Self::DsimIsaac => "DSIM (Isaac Sim)",
+            Self::Nexus => "DoRobot Nexus",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SceneDefinition {
     pub meta: ResourceMeta,
     pub principal_device: ResourceRef,
     pub contract: RobotContract,
+    #[serde(default)]
+    pub simulator: SimulatorBackend,
     pub layout: Value,
     pub props: Value,
+    #[serde(default)]
+    pub robot_initial_pose: RobotInitialPose,
+    #[serde(default)]
+    pub builtin_sample: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SuccessConditions {
@@ -173,6 +344,161 @@ pub struct AgentDefinition {
     pub skills: Vec<ResourceRef>,
     pub parameters: Value,
 }
+
+fn default_llm_provider() -> String {
+    "local".into()
+}
+fn default_max_tool_rounds() -> u32 {
+    8
+}
+fn default_agent_timeout_s() -> u64 {
+    60
+}
+fn default_allowed_safety_tier() -> String {
+    "safe_motion".into()
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AssemblyRobotBinding {
+    SimDevice {
+        device: ResourceRef,
+    },
+    PhysicalFleet {
+        robot_id: String,
+        fallback_device: ResourceRef,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssemblyLlmConfig {
+    /// "local" | "openai-compatible"
+    #[serde(default = "default_llm_provider")]
+    pub provider: String,
+    /// Loopback HTTP (e.g. "http://127.0.0.1:11434/v1") or remote HTTPS (Gate C enforced).
+    pub base_url: String,
+    /// e.g. "qwen2.5:3b-instruct" or "Qwen/Qwen2.5-3B-Instruct"
+    pub model: String,
+    /// None for local loopback without auth; otherwise "DOROBOT_ROBOTICS_LLM_API_KEY" or "DOROBOT_VLM_*".
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default = "default_max_tool_rounds")]
+    pub maximum_tool_rounds: u32,
+    #[serde(default = "default_agent_timeout_s")]
+    pub timeout_seconds: u64,
+    #[serde(default = "default_allowed_safety_tier")]
+    pub allowed_safety_tier: String,
+    #[serde(default)]
+    pub system_prompt: String,
+}
+
+impl AssemblyLlmConfig {
+    pub fn validate_gate_c(&self) -> Result<(), String> {
+        let base_url = self.base_url.trim();
+        if base_url.is_empty() || self.model.trim().is_empty() {
+            return Err(
+                "E_GATE_C_INVALID_CONFIG: LLM base_url and model must not be empty".into(),
+            );
+        }
+        let parsed = url::Url::parse(base_url)
+            .map_err(|e| format!("E_GATE_C_INVALID_ENDPOINT: invalid LLM base_url: {e}"))?;
+        match parsed.scheme() {
+            "https" => {}
+            "http" => {
+                if !is_loopback_endpoint(base_url) {
+                    return Err(
+                        "E_GATE_C_INSECURE_ENDPOINT: non-loopback LLM base_url must use https://"
+                            .into(),
+                    );
+                }
+            }
+            other => {
+                return Err(format!(
+                    "E_GATE_C_INVALID_ENDPOINT: unsupported LLM base_url scheme '{other}'"
+                ));
+            }
+        }
+        if let Some(raw_key) = self.api_key_env.as_deref() {
+            let key = raw_key.trim();
+            if !key.is_empty() {
+                let valid_chars = key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                let allowed_name = key == "DOROBOT_ROBOTICS_LLM_API_KEY"
+                    || key.starts_with("DOROBOT_VLM_");
+                if !valid_chars || !allowed_name {
+                    return Err(
+                        "E_GATE_C_INVALID_ENV: api_key_env must be DOROBOT_ROBOTICS_LLM_API_KEY or DOROBOT_VLM_*"
+                            .into(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssemblySensorBusConfig {
+    #[serde(default = "default_true")]
+    pub enable_readonly_sensors: bool,
+    #[serde(default = "default_true")]
+    pub pose_odometry: bool,
+    #[serde(default = "default_true")]
+    pub map_waypoints: bool,
+    #[serde(default = "default_true")]
+    pub camera_keyframes: bool,
+    #[serde(default = "default_true")]
+    pub object_detection: bool,
+    #[serde(default = "default_true")]
+    pub joint_gripper_stillness: bool,
+}
+
+impl Default for AssemblySensorBusConfig {
+    fn default() -> Self {
+        Self {
+            enable_readonly_sensors: true,
+            pose_odometry: true,
+            map_waypoints: true,
+            camera_keyframes: true,
+            object_detection: true,
+            joint_gripper_stillness: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssemblySkillSlotBinding {
+    pub slot: crate::whole_body::CapabilitySlot,
+    pub skill: ResourceRef,
+    #[serde(default)]
+    pub task: Option<ResourceRef>,
+    #[serde(default)]
+    pub model: Option<ResourceRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssemblyProject {
+    pub meta: ResourceMeta,
+    pub robot: AssemblyRobotBinding,
+    pub scene: ResourceRef,
+    #[serde(default)]
+    pub skill_slots: Vec<AssemblySkillSlotBinding>,
+    #[serde(default)]
+    pub extra_skills: Vec<ResourceRef>,
+    pub llm: AssemblyLlmConfig,
+    #[serde(default)]
+    pub sensor_bus: AssemblySensorBusConfig,
+    #[serde(default)]
+    pub backing_agent: Option<ResourceRef>,
+    #[serde(default)]
+    pub default_prompt: String,
+    #[serde(default)]
+    pub builtin_sample: bool,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ValidationKind {
@@ -220,11 +546,22 @@ pub struct ResourceStore {
     /// Stable instance tombstones retain immutable revisions and historical references.
     #[serde(default)]
     pub removed_skill_ids: BTreeSet<String>,
+    #[serde(default)]
+    pub archived_tasks: BTreeSet<String>,
+    #[serde(default)]
+    pub archived_scenes: BTreeSet<String>,
     pub datasets: BTreeMap<String, DatasetRecord>,
     pub models: BTreeMap<String, ModelRecord>,
     pub orchestrations: BTreeMap<String, OrchestrationDefinition>,
     #[serde(default)]
     pub agents: BTreeMap<String, AgentDefinition>,
+    #[serde(default)]
+    pub assembly_projects: BTreeMap<String, AssemblyProject>,
+    #[serde(default)]
+    pub archived_assembly_projects: BTreeSet<String>,
+    /// Monotonic seed marker so cold-start pure-metadata defaults are injected at most once.
+    #[serde(default)]
+    pub seed_version: u32,
 }
 impl ResourceStore {
     /// Current workers do not implement imported-body adapters. Keep the immutable catalog
@@ -513,14 +850,23 @@ pub enum RoboticsIntent {
     ImportRobot(RobotImportRequest),
     ConfigureRobot(RobotConfigurationRequest),
     SetRobotArchived { asset: ResourceRef, archived: bool },
+    DeleteRobotAsset { asset: ResourceRef },
+    UpdateRobotAssetMeta { asset: ResourceRef, name: String, profile_id: Option<String> },
     SaveDevice(DeviceDefinition),
     SaveScene(SceneDefinition),
+    SetSceneArchived { scene: ResourceRef, archived: bool },
+    DeleteScene { scene: ResourceRef },
     SaveTask(TaskDefinition),
+    SetTaskArchived { task: ResourceRef, archived: bool },
+    DeleteTask { task: ResourceRef },
     SaveSkill(SkillInstance),
     SetSkillEnabled { skill_id: String, enabled: bool },
     RemoveSkill { skill_id: String },
     SaveAgent(AgentDefinition),
     SaveOrchestration(OrchestrationDefinition),
+    SaveAssemblyProject(AssemblyProject),
+    SetAssemblyProjectArchived { project: ResourceRef, archived: bool },
+    DeleteAssemblyProject { project: ResourceRef },
     ImportDataset(DatasetRecord),
     ImportModel(ModelRecord),
     SubmitJob(JobRequest),

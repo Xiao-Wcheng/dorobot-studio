@@ -399,7 +399,7 @@ fn save_resource(store: &mut ResourceStore, intent: RoboticsIntent) -> Result<()
                 .scenes
                 .get(&value.scene.key())
                 .ok_or("Task scene version does not exist")?;
-            require_compatible(&value.contract, &scene.contract)?;
+            require_compatible_for_whole_body(&value.contract, &scene.contract)?;
             if !value.call_schema.is_object() || !conditions_valid(&value.conditions) {
                 return Err(
                     "Task needs an object call schema and positive finite observable thresholds"
@@ -449,7 +449,7 @@ fn save_resource(store: &mut ResourceStore, intent: RoboticsIntent) -> Result<()
             if value.device != scene.principal_device {
                 return Err("Skill must use its task scene's single principal device version / 能力必须绑定任务场景的唯一主机器人版本".into());
             }
-            require_compatible(&skill.contract, &device.contract)?;
+            require_compatible_for_whole_body(&skill.contract, &device.contract)?;
             if let Some(model) = &value.model {
                 require_compatible(
                     &skill.contract,
@@ -549,6 +549,165 @@ fn set_skill_enabled(
         .insert(skill_id.into(), enabled);
     Ok(())
 }
+fn delete_robot_asset(state: &mut RoboticsSnapshot, asset: &ResourceRef) -> Result<(), String> {
+    let key = asset.key();
+    if !state.resources.robot_assets.contains_key(&key) {
+        return Err(format!("Unknown robot version {key}"));
+    }
+    let mut blockers = Vec::new();
+    let mut dev_keys = std::collections::BTreeSet::new();
+    for dev in state.resources.devices.values() {
+        let refs_asset = dev
+            .configuration
+            .get("robot_asset")
+            .and_then(|v| serde_json::from_value::<ResourceRef>(v.clone()).ok())
+            .is_some_and(|r| r == *asset);
+        if refs_asset {
+            dev_keys.insert(dev.meta.reference.key());
+            blockers.push(format!("device {}", dev.meta.reference.key()));
+        }
+    }
+    let mut scene_keys = std::collections::BTreeSet::new();
+    for sc in state.resources.scenes.values() {
+        if dev_keys.contains(&sc.principal_device.key()) {
+            scene_keys.insert(sc.meta.reference.key());
+            blockers.push(format!("scene {}", sc.meta.reference.key()));
+        }
+    }
+    for task in state.resources.tasks.values() {
+        if scene_keys.contains(&task.scene.key()) {
+            blockers.push(format!("task {}", task.meta.reference.key()));
+        }
+    }
+    if !blockers.is_empty() {
+        return Err(format!(
+            "Cannot delete robot {key} (referenced by: {}). Archive it instead / 本体已被引用（{}），请改用归档",
+            blockers.join(", "),
+            blockers.join("、")
+        ));
+    }
+    state.resources.robot_assets.remove(&key);
+    state.resources.archived_robot_assets.remove(&key);
+    Ok(())
+}
+fn update_robot_asset_meta(
+    state: &mut RoboticsSnapshot,
+    asset: &ResourceRef,
+    name: String,
+    profile_id: Option<String>,
+) -> Result<(), String> {
+    let key = asset.key();
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Robot display name cannot be empty / 本体名称不能为空".into());
+    }
+    let entry = state
+        .resources
+        .robot_assets
+        .get_mut(&key)
+        .ok_or_else(|| format!("Unknown robot version {key}"))?;
+    let mut_asset = std::sync::Arc::make_mut(entry);
+    mut_asset.meta.name = trimmed.to_string();
+    mut_asset.mapped_profile_id = profile_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Ok(())
+}
+fn delete_scene(state: &mut RoboticsSnapshot, scene: &ResourceRef) -> Result<(), String> {
+    let key = scene.key();
+    if !state.resources.scenes.contains_key(&key) {
+        return Err(format!("Unknown scene version {key}"));
+    }
+    let mut blockers = Vec::new();
+    for task in state.resources.tasks.values().filter(|t| t.scene == *scene) {
+        blockers.push(format!("task {}", task.meta.reference.key()));
+    }
+    for job in state.jobs.values().filter(|j| !j.phase.terminal()) {
+        if job.request.scene.as_ref() == Some(scene) {
+            blockers.push(format!("active job {}", job.id));
+        }
+    }
+    if !blockers.is_empty() {
+        return Err(format!(
+            "Cannot delete scene {key} (referenced by: {}). Archive it instead / 场景已被引用（{}），请改用归档",
+            blockers.join(", "),
+            blockers.join("、")
+        ));
+    }
+    state.resources.scenes.remove(&key);
+    state.resources.archived_scenes.remove(&key);
+    Ok(())
+}
+fn delete_task(state: &mut RoboticsSnapshot, task: &ResourceRef) -> Result<(), String> {
+    let key = task.key();
+    if !state.resources.tasks.contains_key(&key) {
+        return Err(format!("Unknown task version {key}"));
+    }
+    let mut blockers = Vec::new();
+    for ds in state
+        .resources
+        .datasets
+        .values()
+        .filter(|d| d.task == *task)
+    {
+        blockers.push(format!("dataset {}", ds.meta.reference.key()));
+    }
+    let auto_skill_def_id = format!("task.{}", task.id);
+    for inst in state.resources.skill_instances.values() {
+        let points_to_task = state
+            .resources
+            .skill_definitions
+            .get(&inst.definition.key())
+            .is_some_and(|sd| sd.task == *task)
+            || (inst.definition.id == auto_skill_def_id
+                && inst.definition.version == task.version);
+        if points_to_task {
+            blockers.push(format!("skill {}", inst.meta.reference.key()));
+        }
+    }
+    for model in state.resources.models.values() {
+        let refs_task = model
+            .provenance
+            .get("task")
+            .and_then(|v| serde_json::from_value::<ResourceRef>(v.clone()).ok())
+            .is_some_and(|r| r == *task);
+        if refs_task {
+            blockers.push(format!("model {}", model.meta.reference.key()));
+        }
+    }
+    for job in state.jobs.values().filter(|j| !j.phase.terminal()) {
+        let req_refs = serde_json::to_value(&job.request)
+            .ok()
+            .and_then(|v| v.get("task").cloned())
+            .and_then(|v| serde_json::from_value::<ResourceRef>(v).ok())
+            .is_some_and(|r| r == *task);
+        if req_refs {
+            blockers.push(format!("active job {}", job.id));
+        }
+    }
+    if !blockers.is_empty() {
+        let bullets = blockers
+            .iter()
+            .map(|b| format!("• {b}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(format!(
+            "Cannot delete task {key}（请改用归档或先解除以下关联资源）:\n{bullets}"
+        ));
+    }
+    state.resources.tasks.remove(&key);
+    state.resources.archived_tasks.remove(&key);
+    let skill_def_key = format!("task.{}@{}", task.id, task.version);
+    if !state
+        .resources
+        .skill_instances
+        .values()
+        .any(|inst| inst.definition.key() == skill_def_key)
+    {
+        state.resources.skill_definitions.remove(&skill_def_key);
+    }
+    Ok(())
+}
 fn remove_skill(state: &mut RoboticsSnapshot, skill_id: &str) -> Result<(), String> {
     if !state
         .resources
@@ -578,6 +737,97 @@ fn require_compatible(left: &RobotContract, right: &RobotContract) -> Result<(),
             differences.join(", ")
         ))
     }
+}
+
+fn require_compatible_for_whole_body(
+    left: &RobotContract,
+    right: &RobotContract,
+) -> Result<(), String> {
+    if crate::whole_body::contracts_compatible_for_whole_body(left, right) {
+        return Ok(());
+    }
+    require_compatible(left, right)
+}
+
+fn now_unix_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+fn enforce_whole_body_handoff(
+    store: &ResourceStore,
+    request: &JobRequest,
+    guard: &mut crate::whole_body::CapabilityHandoffGuard,
+    now_ns: u64,
+) -> Result<(), String> {
+    use JobOperation::*;
+    if !matches!(request.operation, InvokeSkill | RunOrchestration | TestAgent) {
+        return Ok(());
+    }
+    if crate::whole_body::is_host_estop_latched() {
+        return Err(format!(
+            "Host E-STOP latched ({}): confirm safety and rearm before starting motion",
+            crate::whole_body::host_estop_reason()
+        ));
+    }
+    if request.operation == InvokeSkill {
+        if let Some(skill_ref) = &request.skill {
+            let inst = store
+                .skill_instances
+                .get(&skill_ref.key())
+                .ok_or("Unknown skill instance version")?;
+            let def = store
+                .skill_definitions
+                .get(&inst.definition.key())
+                .ok_or("Unknown skill definition version")?;
+            let slot = crate::whole_body::CapabilitySlot::infer_from_profile_or_name(
+                &def.contract.robot_profile,
+                &inst.meta.name,
+            );
+            let samples: Vec<crate::whole_body::StillnessSample> = request
+                .parameters
+                .get("stillness_samples")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("Invalid stillness_samples: {e}"))?
+                .unwrap_or_default();
+            let expected_joints = request
+                .parameters
+                .get("expected_joint_count")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .or_else(|| {
+                    store
+                        .devices
+                        .get(&inst.device.key())
+                        .and_then(|d| d.configuration.get("joint_names"))
+                        .and_then(Value::as_array)
+                        .filter(|arr| !arr.is_empty())
+                        .map(Vec::len)
+                });
+            if request
+                .parameters
+                .get("require_stillness_check")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                crate::whole_body::check_stillness_samples_with_expected_joints(
+                    &samples,
+                    now_ns,
+                    None,
+                    expected_joints,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            guard
+                .acquire_slot_with_expected_joints(slot, &samples, now_ns, expected_joints)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 /// Contract equality does not identify a scene or a particular configured robot.
 /// Validate only the skills actually used by this composite operation; offline
@@ -666,7 +916,7 @@ fn composite_scene_bindings(store: &ResourceStore, request: &JobRequest) -> Resu
                 scene.principal_device.key()
             ));
         }
-        require_compatible(&scene.contract, &definition.contract)?;
+        require_compatible_for_whole_body(&scene.contract, &definition.contract)?;
     }
     Ok(())
 }
@@ -730,14 +980,18 @@ fn preflight(store: &ResourceStore, request: &JobRequest) -> Result<(), String> 
         _ => {}
     }
     let mut contracts = Vec::new();
+    let mut task_contract = None;
+    let mut model_contract = None;
+    let mut dataset_contract = None;
+    let mut skill_contract = None;
     if let Some(r) = &request.task {
-        contracts.push(
-            &store
-                .tasks
-                .get(&r.key())
-                .ok_or("Unknown task version")?
-                .contract,
-        );
+        let c = &store
+            .tasks
+            .get(&r.key())
+            .ok_or("Unknown task version")?
+            .contract;
+        task_contract = Some(c);
+        contracts.push(c);
     }
     if let Some(r) = &request.scene {
         contracts.push(
@@ -749,22 +1003,22 @@ fn preflight(store: &ResourceStore, request: &JobRequest) -> Result<(), String> 
         );
     }
     if let Some(r) = &request.model {
-        contracts.push(
-            &store
-                .models
-                .get(&r.key())
-                .ok_or("Unknown model version")?
-                .contract,
-        );
+        let c = &store
+            .models
+            .get(&r.key())
+            .ok_or("Unknown model version")?
+            .contract;
+        model_contract = Some(c);
+        contracts.push(c);
     }
     if let Some(r) = &request.dataset {
-        contracts.push(
-            &store
-                .datasets
-                .get(&r.key())
-                .ok_or("Unknown dataset version")?
-                .contract,
-        );
+        let c = &store
+            .datasets
+            .get(&r.key())
+            .ok_or("Unknown dataset version")?
+            .contract;
+        dataset_contract = Some(c);
+        contracts.push(c);
     }
     if let Some(r) = &request.skill {
         let skill = store
@@ -774,13 +1028,13 @@ fn preflight(store: &ResourceStore, request: &JobRequest) -> Result<(), String> 
         if request.operation != JobOperation::UnloadSkill && !store.skill_is_enabled(r) {
             return Err("Skill instance is disabled".into());
         }
-        contracts.push(
-            &store
-                .skill_definitions
-                .get(&skill.definition.key())
-                .ok_or("Unknown skill definition version")?
-                .contract,
-        );
+        let c = &store
+            .skill_definitions
+            .get(&skill.definition.key())
+            .ok_or("Unknown skill definition version")?
+            .contract;
+        skill_contract = Some(c);
+        contracts.push(c);
     }
     if let Some(r) = &request.orchestration {
         let orchestration = store
@@ -820,9 +1074,34 @@ fn preflight(store: &ResourceStore, request: &JobRequest) -> Result<(), String> 
             }
         }
     }
+    if let (Some(d), Some(t)) = (dataset_contract, task_contract) {
+        require_compatible(d, t)?;
+    }
+    if let (Some(m), Some(t)) = (model_contract, task_contract) {
+        require_compatible(m, t)?;
+    }
+    if let (Some(m), Some(s)) = (model_contract, skill_contract) {
+        require_compatible(m, s)?;
+    }
+    let allow_whole_body_composition = matches!(
+        request.operation,
+        LoadScene
+            | LoadSkill
+            | UnloadSkill
+            | InvokeSkill
+            | ValidateAgent
+            | TestAgent
+            | ValidateOrchestration
+            | RunOrchestration
+            | TrainRl
+    );
     if let Some(first) = contracts.first() {
         for contract in contracts.iter().skip(1) {
-            require_compatible(first, contract)?;
+            if allow_whole_body_composition {
+                require_compatible_for_whole_body(first, contract)?;
+            } else {
+                require_compatible(first, contract)?;
+            }
         }
     }
     if contracts
@@ -831,13 +1110,22 @@ fn preflight(store: &ResourceStore, request: &JobRequest) -> Result<(), String> 
     {
         return Err("Imported robot is available for description/preview only; physics, capture and training adapters are not qualified / 导入本体仅可查看和预览，尚未完成仿真、采集和训练适配".into());
     }
-    if request
+    validate_execution_target(request)?;
+    Ok(())
+}
+
+pub fn validate_execution_target(request: &JobRequest) -> Result<(), String> {
+    if let Some(raw_target) = request.parameters.get("execution_target") {
+        let target: PolicyExecutionTarget = serde_json::from_value(raw_target.clone())
+            .map_err(|e| format!("E_EXEC_TARGET_INVALID: {e}"))?;
+        target.validate_gate_c()?;
+    } else if request
         .parameters
         .get("real_hardware")
         .and_then(Value::as_bool)
         == Some(true)
     {
-        return Err("This service supports simulation only".into());
+        return Err("E_EXEC_TARGET_REQUIRED: Real hardware execution requires an explicit ArpLiveRobot target with C3 sign-off and active ARP lease".into());
     }
     Ok(())
 }
@@ -1048,7 +1336,7 @@ fn execution_ready(state: &RoboticsSnapshot, request: &JobRequest) -> Result<(),
                 .skill_definitions
                 .get(&skill.definition.key())
                 .ok_or("Skill definition missing")?;
-            require_compatible(&resident.contract, &definition.contract)?;
+            require_compatible_for_whole_body(&resident.contract, &definition.contract)?;
             let task = state
                 .resources
                 .tasks
@@ -1063,9 +1351,30 @@ fn execution_ready(state: &RoboticsSnapshot, request: &JobRequest) -> Result<(),
                     .as_ref()
                     .is_some_and(|model| !state.loaded_models.contains(model))
             {
-                return Err(
-                    "Load the skill's selected model before loading the skill instance".into(),
-                );
+                let is_slotted_or_builtin_sample = skill
+                    .arguments
+                    .get("builtin_sample")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                    || skill
+                        .arguments
+                        .get("capability_slot")
+                        .and_then(Value::as_str)
+                        .is_some()
+                    || skill.model.as_ref().is_some_and(|m| {
+                        state
+                            .resources
+                            .models
+                            .get(&m.key())
+                            .and_then(|rec| rec.provenance.get("builtin_sample"))
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                    });
+                if !is_slotted_or_builtin_sample {
+                    return Err(
+                        "Load the skill's selected model before loading the skill instance".into(),
+                    );
+                }
             }
         }
     }
@@ -1395,6 +1704,1702 @@ fn accept_resource_event(
     }
 }
 
+/// Idempotently seed pure-metadata (`readiness: "unloaded"`) 25-DoF G1 Dex1 defaults on a
+/// brand-new empty store. Allocates zero subprocesses, ports, or network connections.
+pub fn seed_default_g1_dex1_resources(store: &mut ResourceStore) -> bool {
+    if store.seed_version > 0
+        || !store.devices.is_empty()
+        || !store.scenes.is_empty()
+        || !store.tasks.is_empty()
+    {
+        return false;
+    }
+    let cameras = serde_json::json!(["head_rgb", "left_wrist_rgb", "right_wrist_rgb"]);
+    let sim_contract = RobotContract {
+        robot_profile: "unitree_g1_23dof_dex1".into(),
+        base_mode: BaseMode::Fixed,
+        action_schema: "dorobot.g1-23dof-dex1.pos25.v1".into(),
+        observation_schema: "dorobot.g1-23dof-dex1.qpos25-rgb3.v1".into(),
+        physics_profile: "mujoco.g1-dex1.sim.v1".into(),
+        sensor_profile: "dorobot.g1-3cam-rgb.v1".into(),
+    };
+    let real_contract = RobotContract {
+        robot_profile: "unitree_g1_23dof_dex1_real".into(),
+        base_mode: BaseMode::Fixed,
+        action_schema: "dorobot.g1-23dof-dex1.pos25.v1".into(),
+        observation_schema: "dorobot.g1-23dof-dex1.qpos25-rgb3.v1".into(),
+        physics_profile: "real.g1-dex1.arm-sdk.v1".into(),
+        sensor_profile: "dorobot.g1-3cam-rgb.v1".into(),
+    };
+    let sim_dev_ref = ResourceRef {
+        id: "g1-dex1-sim-device".into(),
+        version: 1,
+    };
+    let real_dev_ref = ResourceRef {
+        id: "g1-dex1-real-device".into(),
+        version: 1,
+    };
+    let sim_scene_ref = ResourceRef {
+        id: "g1-dex1-tabletop-sim-scene".into(),
+        version: 1,
+    };
+    let real_scene_ref = ResourceRef {
+        id: "g1-dex1-tabletop-real-scene".into(),
+        version: 1,
+    };
+    let sample_task_ref = ResourceRef {
+        id: "g1-dex1-sample-pick-task".into(),
+        version: 1,
+    };
+
+    store.devices.insert(
+        sim_dev_ref.key(),
+        DeviceDefinition {
+            meta: ResourceMeta {
+                reference: sim_dev_ref.clone(),
+                name: "Unitree G1 23-DoF + Dex1 (Sim)".into(),
+                description: "Default simulation metadata; requires explicit launch.".into(),
+            },
+            contract: sim_contract.clone(),
+            configuration: serde_json::json!({
+                "cameras": cameras,
+                "physical_device_id": "g1-sim-01"
+            }),
+            readiness: "unloaded".into(),
+        },
+    );
+    store.devices.insert(
+        real_dev_ref.key(),
+        DeviceDefinition {
+            meta: ResourceMeta {
+                reference: real_dev_ref.clone(),
+                name: "Unitree G1 23-DoF + Dex1 (Real)".into(),
+                description: "Default hardware metadata; zero network traffic until connected."
+                    .into(),
+            },
+            contract: real_contract.clone(),
+            configuration: serde_json::json!({
+                "cameras": cameras,
+                "physical_device_id": "g1-01",
+                "arp_ws_url": "ws://192.168.123.164:8090/ws",
+                "zenoh_endpoint": "tcp/192.168.123.164:7447"
+            }),
+            readiness: "unloaded".into(),
+        },
+    );
+    store.scenes.insert(
+        sim_scene_ref.key(),
+        SceneDefinition {
+            meta: ResourceMeta {
+                reference: sim_scene_ref.clone(),
+                name: "G1 Dex1 桌面工作台（仿真）".into(),
+                description: "Standard 25-DoF G1 Dex1 3-camera simulation tabletop scene.".into(),
+            },
+            principal_device: sim_dev_ref.clone(),
+            contract: sim_contract.clone(),
+            layout: serde_json::json!({"environment_id": "g1-dex1-tabletop", "instances": []}),
+            props: serde_json::json!({
+                "cameras": cameras,
+                "source": "builtin_seed"
+            }),
+            simulator: SimulatorBackend::Mujoco,
+            robot_initial_pose: RobotInitialPose::default(),
+            builtin_sample: true,
+        },
+    );
+    store.scenes.insert(
+        real_scene_ref.key(),
+        SceneDefinition {
+            meta: ResourceMeta {
+                reference: real_scene_ref.clone(),
+                name: "G1 Dex1 桌面工作台（实机）".into(),
+                description: "Standard 25-DoF G1 Dex1 3-camera real hardware tabletop scene."
+                    .into(),
+            },
+            principal_device: real_dev_ref.clone(),
+            contract: real_contract,
+            simulator: SimulatorBackend::Mujoco,
+            layout: serde_json::json!({"environment_id": "g1-dex1-tabletop", "instances": []}),
+            props: serde_json::json!({
+                "cameras": cameras,
+                "source": "builtin_seed"
+            }),
+            robot_initial_pose: RobotInitialPose::default(),
+            builtin_sample: true,
+        },
+    );
+    store.tasks.insert(
+        sample_task_ref.key(),
+        TaskDefinition {
+            meta: ResourceMeta {
+                reference: sample_task_ref,
+                name: "G1 Dex1 Tabletop Starter Task".into(),
+                description: "G1 23-DoF + Dex1 tabletop starter task".into(),
+            },
+            scene: sim_scene_ref,
+            contract: sim_contract,
+            call_schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+            conditions: SuccessConditions {
+                observables: serde_json::json!({"all":[{"source":"task_observation","path":"assessment.success","operator":"eq","value":true}]}),
+                ..SuccessConditions::default()
+            },
+            configuration: serde_json::json!({
+                "dorobot_task_spec": {
+                    "schema_version": "dorobot.task.spec/v2",
+                    "lifecycle_state": "draft",
+                    "provenance_mode": "sim",
+                    "canonical_profile_id": "unitree_g1_23dof_dex1",
+                    "principal_device_ref": sim_dev_ref.key(),
+                    "target_episodes": 20,
+                    "project": "local",
+                    "dataflow_template": "g1_sim_vr_collect.yml",
+                    "abnormal_ratio": 0.0,
+                    "initial_state_desc": "G1 23-DoF + Dex1 tabletop starter task",
+                    "reset_countdown_sec": 3,
+                    "atomic_steps": [],
+                    "raw_dataset_roots": [],
+                    "archived": false,
+                    "source": {"kind": "local"}
+                }
+            }),
+        },
+    );
+    store.seed_version = 1;
+    true
+}
+
+fn save_assembly_project(
+    store: &mut ResourceStore,
+    mut project: AssemblyProject,
+) -> Result<(), String> {
+    validate_meta(&project.meta)?;
+    project.llm.validate_gate_c()?;
+    if !store.scenes.contains_key(&project.scene.key()) {
+        return Err(format!(
+            "Assembly project scene version {} does not exist",
+            project.scene.key()
+        ));
+    }
+    match &project.robot {
+        AssemblyRobotBinding::SimDevice { device } => {
+            if !store.devices.contains_key(&device.key()) {
+                return Err(format!(
+                    "Assembly project device version {} does not exist",
+                    device.key()
+                ));
+            }
+        }
+        AssemblyRobotBinding::PhysicalFleet {
+            robot_id,
+            fallback_device,
+        } => {
+            if robot_id.trim().is_empty() {
+                return Err("Assembly project physical robot_id must not be empty".into());
+            }
+            if !store.devices.contains_key(&fallback_device.key()) {
+                return Err(format!(
+                    "Assembly project fallback device version {} does not exist",
+                    fallback_device.key()
+                ));
+            }
+        }
+    }
+    let mut skills: Vec<ResourceRef> = Vec::new();
+    for slot_bind in &project.skill_slots {
+        if !store.skill_instances.contains_key(&slot_bind.skill.key()) {
+            return Err(format!(
+                "Assembly project skill instance {} does not exist",
+                slot_bind.skill.key()
+            ));
+        }
+        if !skills.contains(&slot_bind.skill) {
+            skills.push(slot_bind.skill.clone());
+        }
+    }
+    for extra in &project.extra_skills {
+        if !store.skill_instances.contains_key(&extra.key()) {
+            return Err(format!(
+                "Assembly project extra skill instance {} does not exist",
+                extra.key()
+            ));
+        }
+        if !skills.contains(extra) {
+            skills.push(extra.clone());
+        }
+    }
+    let agent_ref = project.backing_agent.clone().unwrap_or_else(|| ResourceRef {
+        id: format!("agent.{}", project.meta.reference.id),
+        version: project.meta.reference.version,
+    });
+    let api_key_env_val = project
+        .llm
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| Value::String(s.to_string()))
+        .unwrap_or(Value::Null);
+    let agent_def = AgentDefinition {
+        meta: ResourceMeta {
+            reference: agent_ref.clone(),
+            name: format!("{} Agent", project.meta.name),
+            description: project.meta.description.clone(),
+        },
+        provider: project.llm.provider.clone(),
+        endpoint: project.llm.base_url.clone(),
+        model: project.llm.model.clone(),
+        system_prompt: project.llm.system_prompt.clone(),
+        skills,
+        parameters: serde_json::json!({
+            "allowed_safety_tier": project.llm.allowed_safety_tier,
+            "maximum_tool_rounds": project.llm.maximum_tool_rounds,
+            "timeout_seconds": project.llm.timeout_seconds,
+            "timeout_sim_s": 30.0,
+            "rules": {
+                "all": [{
+                    "source": "task_observation",
+                    "path": "assessment.success",
+                    "operator": "eq",
+                    "value": true
+                }]
+            },
+            "enable_readonly_sensors": project.sensor_bus.enable_readonly_sensors,
+            "sensor_bus": project.sensor_bus,
+            "assembly_project": project.meta.reference.key(),
+            "api_key_env": api_key_env_val,
+        }),
+    };
+    project.backing_agent = Some(agent_ref.clone());
+    store.agents.insert(agent_ref.key(), agent_def);
+    store
+        .assembly_projects
+        .insert(project.meta.reference.key(), project);
+    Ok(())
+}
+
+fn delete_assembly_project(
+    store: &mut ResourceStore,
+    project: &ResourceRef,
+) -> Result<(), String> {
+    let key = project.key();
+    if store.assembly_projects.remove(&key).is_none() {
+        return Err(format!("Unknown assembly project {key}"));
+    }
+    store.archived_assembly_projects.remove(&key);
+    Ok(())
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65521;
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in bytes {
+        s1 = (s1 + b as u32) % MOD_ADLER;
+        s2 = (s2 + s1) % MOD_ADLER;
+    }
+    (s2 << 16) | s1
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(payload);
+    let mut crc_buf = Vec::with_capacity(4 + payload.len());
+    crc_buf.extend_from_slice(tag);
+    crc_buf.extend_from_slice(payload);
+    out.extend_from_slice(&crc32_ieee(&crc_buf).to_be_bytes());
+}
+
+fn encode_rgb_png_stored(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    let stride = (width * 3) as usize;
+    let mut raw = Vec::with_capacity((stride + 1) * height as usize);
+    for y in 0..height as usize {
+        raw.push(0); // filter type None
+        let start = y * stride;
+        raw.extend_from_slice(&rgb[start..start + stride]);
+    }
+    let mut zlib = Vec::with_capacity(raw.len() + 32);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let chunk_len = (raw.len() - offset).min(65535);
+        let bfinal = u8::from(offset + chunk_len == raw.len());
+        zlib.push(bfinal);
+        let len_u16 = chunk_len as u16;
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+        offset += chunk_len;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IDAT", &zlib);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn render_builtin_sample_cam_png(cam_idx: usize, ep: u64, frame: usize, total: usize) -> Vec<u8> {
+    let w = 96u32;
+    let h = 72u32;
+    let mut rgb = vec![0u8; (w * h * 3) as usize];
+    let t = frame as f32 / (total.saturating_sub(1)).max(1) as f32;
+    let phase = (t * std::f32::consts::PI * 2.0).sin();
+    let cube_cx = match cam_idx {
+        0 => 48.0 + phase * 18.0 + (ep as f32 - 1.0) * 6.0,
+        1 => 42.0 + (0.5 - t) * 26.0,
+        _ => 54.0 + (t - 0.5) * 26.0,
+    } as i32;
+    let cube_cy = match cam_idx {
+        0 => 42.0 - (t * std::f32::consts::PI).sin() * 14.0,
+        1 => 38.0 - (t * std::f32::consts::PI).sin() * 10.0,
+        _ => 40.0 - (t * std::f32::consts::PI).sin() * 12.0,
+    } as i32;
+    let (bg_top, bg_bot) = match cam_idx {
+        0 => ([224u8, 232, 242], [186u8, 174, 152]),
+        1 => ([218u8, 236, 228], [176u8, 168, 148]),
+        _ => ([234u8, 226, 238], [182u8, 166, 152]),
+    };
+    let horizon = 28i32;
+    let bar_w = ((frame + 1) as f32 / total.max(1) as f32 * w as f32) as u32;
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            let mut px = if y < 6 {
+                // Top progress bar strip marking builtin sample frame progression.
+                if (x as u32) < bar_w {
+                    [37u8, 87, 167]
+                } else {
+                    [44u8, 52, 64]
+                }
+            } else if y < horizon {
+                bg_top
+            } else {
+                // Tabletop surface with subtle perspective grid.
+                let grid = ((x + 12) % 16 == 0) || ((y - horizon) % 10 == 0);
+                if grid {
+                    [bg_bot[0].saturating_sub(24), bg_bot[1].saturating_sub(24), bg_bot[2].saturating_sub(24)]
+                } else {
+                    bg_bot
+                }
+            };
+            // Target basket on right side.
+            if (68..=86).contains(&x) && (36..=56).contains(&y) {
+                let border = x == 68 || x == 86 || y == 36 || y == 56;
+                px = if border { [46, 118, 82] } else { [92, 168, 128] };
+            }
+            // Moving red target cube.
+            if (x - cube_cx).abs() <= 6 && (y - cube_cy).abs() <= 6 {
+                px = if (y - cube_cy) < -3 { [238, 92, 92] } else { [204, 48, 52] };
+            }
+            // Stylized left/right gripper arms approaching the cube.
+            let left_x = cube_cx - 10 + ((t * std::f32::consts::PI).sin() * 4.0) as i32;
+            let right_x = cube_cx + 10 - ((t * std::f32::consts::PI).sin() * 4.0) as i32;
+            if (y - cube_cy).abs() <= 2 && ((left_x - 3)..=(left_x + 2)).contains(&x) {
+                px = [48, 62, 82];
+            }
+            if (y - cube_cy).abs() <= 2 && ((right_x - 2)..=(right_x + 3)).contains(&x) {
+                px = [48, 62, 82];
+            }
+            let idx = ((y as u32 * w + x as u32) * 3) as usize;
+            rgb[idx..idx + 3].copy_from_slice(&px);
+        }
+    }
+    encode_rgb_png_stored(w, h, &rgb)
+}
+
+fn sha256_hex(label: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(label.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn write_builtin_sample_dataset(ds_root: &std::path::Path) -> Result<(), String> {
+    use arrow_array::builder::{FixedSizeListBuilder, Float32Builder};
+    use arrow_array::{Float64Array, Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use parquet::arrow::ArrowWriter;
+
+    if ds_root.join("meta/info.json").is_file() {
+        return Ok(());
+    }
+    const DIM: i32 = 25;
+    const EPISODES: u64 = 3;
+    const FRAMES_PER_EP: usize = 45;
+    const FPS: f64 = 30.0;
+    const JOINT_NAMES: [&str; 25] = [
+        "left_hip_pitch", "left_hip_roll", "left_hip_yaw", "left_knee", "left_ankle_pitch", "left_ankle_roll",
+        "right_hip_pitch", "right_hip_roll", "right_hip_yaw", "right_knee", "right_ankle_pitch", "right_ankle_roll",
+        "waist_yaw",
+        "left_shoulder_pitch", "left_shoulder_roll", "left_shoulder_yaw", "left_elbow", "left_wrist_roll",
+        "right_shoulder_pitch", "right_shoulder_roll", "right_shoulder_yaw", "right_elbow", "right_wrist_roll",
+        "left_dex1_gripper", "right_dex1_gripper",
+    ];
+    const CAMS: [&str; 3] = [
+        "observation.images.head_rgb",
+        "observation.images.left_wrist_rgb",
+        "observation.images.right_wrist_rgb",
+    ];
+
+    let meta_dir = ds_root.join("meta");
+    let chunk_dir = ds_root.join("data/chunk-000");
+    std::fs::create_dir_all(&meta_dir).map_err(|e| format!("create sample meta dir: {e}"))?;
+    std::fs::create_dir_all(&chunk_dir).map_err(|e| format!("create sample data dir: {e}"))?;
+
+    let mut features = serde_json::json!({
+        "observation.state": {"dtype": "float32", "shape": [25], "names": JOINT_NAMES},
+        "action": {"dtype": "float32", "shape": [25], "names": JOINT_NAMES},
+    });
+    for cam in CAMS {
+        features[cam] = serde_json::json!({"dtype": "image", "shape": [72, 96, 3]});
+    }
+    let info = serde_json::json!({
+        "codebase_version": "v2.1",
+        "robot_type": "unitree_g1_23dof_dex1",
+        "total_episodes": EPISODES,
+        "total_frames": EPISODES * FRAMES_PER_EP as u64,
+        "total_tasks": 1,
+        "total_chunks": 1,
+        "chunks_size": 1000,
+        "fps": FPS,
+        "video": false,
+        "provenance": "builtin_sample",
+        "evidence_tier": "OFFLINE_MOCK",
+        "data_path": "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet",
+        "features": features,
+    });
+    std::fs::write(
+        meta_dir.join("info.json"),
+        serde_json::to_vec_pretty(&info).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("write sample info.json: {e}"))?;
+    std::fs::write(
+        meta_dir.join("tasks.jsonl"),
+        "{\"task_index\":0,\"task\":\"g1-dex1-sample-pick\"}\n",
+    )
+    .map_err(|e| format!("write sample tasks.jsonl: {e}"))?;
+    let mut episodes_jsonl = String::new();
+    for ep in 0..EPISODES {
+        episodes_jsonl.push_str(&format!(
+            "{{\"episode_index\":{ep},\"tasks\":[\"g1-dex1-sample-pick\"],\"length\":{FRAMES_PER_EP}}}\n"
+        ));
+    }
+    std::fs::write(meta_dir.join("episodes.jsonl"), episodes_jsonl)
+        .map_err(|e| format!("write sample episodes.jsonl: {e}"))?;
+
+    let vec_field = |name: &str| {
+        Field::new(
+            name,
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), DIM),
+            false,
+        )
+    };
+    let schema = Arc::new(Schema::new(vec![
+        vec_field("observation.state"),
+        vec_field("action"),
+        Field::new("timestamp", DataType::Float64, false),
+        Field::new("frame_index", DataType::Int64, false),
+        Field::new("episode_index", DataType::Int64, false),
+        Field::new("index", DataType::Int64, false),
+        Field::new("task_index", DataType::Int64, false),
+    ]));
+
+    let mut global_idx = 0i64;
+    for ep in 0..EPISODES {
+        let mut state_b = FixedSizeListBuilder::new(Float32Builder::new(), DIM);
+        let mut action_b = FixedSizeListBuilder::new(Float32Builder::new(), DIM);
+        let mut ts_v = Vec::with_capacity(FRAMES_PER_EP);
+        let mut fi_v = Vec::with_capacity(FRAMES_PER_EP);
+        let mut ei_v = Vec::with_capacity(FRAMES_PER_EP);
+        let mut gi_v = Vec::with_capacity(FRAMES_PER_EP);
+        let mut ti_v = Vec::with_capacity(FRAMES_PER_EP);
+        let ep_bias = (ep as f32 - 1.0) * 0.08;
+        for f in 0..FRAMES_PER_EP {
+            let u = f as f32 / (FRAMES_PER_EP - 1) as f32;
+            let wave = (u * std::f32::consts::PI).sin();
+            let sweep = (u * std::f32::consts::PI * 2.0).sin();
+            let mut q = [0.0f32; 25];
+            // Gentle torso sway + smooth dual-arm reach, grasp, lift, return.
+            q[12] = sweep * 0.12 + ep_bias * 0.5;
+            q[13] = -0.35 - 0.55 * wave; // left shoulder pitch
+            q[14] = 0.18 + 0.16 * wave; // left shoulder roll
+            q[16] = 0.55 + 0.45 * wave; // left elbow
+            q[18] = -0.30 - 0.60 * wave; // right shoulder pitch
+            q[19] = -0.18 - 0.14 * wave; // right shoulder roll
+            q[21] = 0.50 + 0.42 * wave; // right elbow
+            q[23] = (wave * 0.9).clamp(0.0, 1.0); // left gripper
+            q[24] = (wave * 0.85).clamp(0.0, 1.0); // right gripper
+            let mut act = q;
+            act[13] -= 0.02 * sweep;
+            act[18] += 0.02 * sweep;
+            state_b.values().append_slice(&q);
+            state_b.append(true);
+            action_b.values().append_slice(&act);
+            action_b.append(true);
+            ts_v.push(f as f64 / FPS);
+            fi_v.push(f as i64);
+            ei_v.push(ep as i64);
+            gi_v.push(global_idx);
+            ti_v.push(0i64);
+            global_idx += 1;
+        }
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(state_b.finish()),
+                Arc::new(action_b.finish()),
+                Arc::new(Float64Array::from(ts_v)),
+                Arc::new(Int64Array::from(fi_v)),
+                Arc::new(Int64Array::from(ei_v)),
+                Arc::new(Int64Array::from(gi_v)),
+                Arc::new(Int64Array::from(ti_v)),
+            ],
+        )
+        .map_err(|e| format!("build sample parquet batch: {e}"))?;
+        let pq_path = chunk_dir.join(format!("episode_{ep:06}.parquet"));
+        let file = std::fs::File::create(&pq_path)
+            .map_err(|e| format!("create sample parquet: {e}"))?;
+        let mut writer = ArrowWriter::try_new(file, schema.clone(), None)
+            .map_err(|e| format!("init sample ArrowWriter: {e}"))?;
+        writer
+            .write(&batch)
+            .map_err(|e| format!("write sample parquet: {e}"))?;
+        writer
+            .close()
+            .map_err(|e| format!("close sample parquet: {e}"))?;
+
+        for (cam_idx, cam) in CAMS.iter().enumerate() {
+            let img_dir = ds_root
+                .join("images")
+                .join(cam)
+                .join(format!("episode_{ep:06}"));
+            std::fs::create_dir_all(&img_dir)
+                .map_err(|e| format!("create sample image dir: {e}"))?;
+            for f in 0..FRAMES_PER_EP {
+                let png = render_builtin_sample_cam_png(cam_idx, ep, f, FRAMES_PER_EP);
+                std::fs::write(img_dir.join(format!("frame_{f:06}.png")), png)
+                    .map_err(|e| format!("write sample frame: {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn default_task_observables() -> Value {
+    serde_json::json!({"all":[{"source":"task_observation","path":"assessment.success","operator":"eq","value":true}]})
+}
+
+fn loco_skill_call_schema() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "vx_mps": {"type": "number"},
+            "vy_mps": {"type": "number"},
+            "wz_radps": {"type": "number"},
+            "duration_s": {"type": "number"}
+        },
+        "additionalProperties": false
+    })
+}
+
+fn nav_skill_call_schema() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "waypoint": {"type": "string"},
+            "goal_xy_yaw": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+            "x": {"type": "number"},
+            "y": {"type": "number"},
+            "yaw": {"type": "number"}
+        },
+        "additionalProperties": false
+    })
+}
+
+fn grasp_skill_call_schema() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "target_object": {"type": "string"},
+            "place_target": {"type": "string"}
+        },
+        "additionalProperties": false
+    })
+}
+
+/// Idempotently repair previously seeded v2 whole-body sample records (G59) without overwriting
+/// user-modified resources or bumping `seed_version`.
+fn repair_seeded_v2_wholebody_samples(store: &mut ResourceStore) -> bool {
+    let mut changed = false;
+    let default_obs = default_task_observables();
+
+    for (scene_key, replacements) in [
+        (
+            "g1-warehouse-nav-pick@1",
+            &[
+                ("table_pick", "table-pick"),
+                ("red_cube", "red-cube"),
+                ("drop_basket", "drop-basket"),
+            ][..],
+        ),
+        ("g1-isaac-factory-line@1", &[("part_a", "part-a")][..]),
+        ("adora-nexus-corridor@1", &[("marker_post", "marker-post")][..]),
+    ] {
+        if let Some(scene) = store.scenes.get_mut(scene_key) {
+            if scene.builtin_sample {
+                if let Some(objs) = scene
+                    .props
+                    .get_mut("objects")
+                    .and_then(Value::as_array_mut)
+                {
+                    for obj in objs {
+                        if let Some(id_val) = obj.get_mut("id") {
+                            let replacement = id_val.as_str().and_then(|s| {
+                                replacements
+                                    .iter()
+                                    .find(|(from, _)| *from == s)
+                                    .map(|(_, to)| *to)
+                            });
+                            if let Some(to) = replacement {
+                                *id_val = Value::String(to.to_string());
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (task_key, def_key, schema) in [
+        (
+            "g1-locomotion-stand-walk@1",
+            "task.g1-locomotion-stand-walk@1",
+            loco_skill_call_schema(),
+        ),
+        (
+            "g1-walk-and-place-box@1",
+            "task.g1-walk-and-place-box@1",
+            nav_skill_call_schema(),
+        ),
+        (
+            "g1-dex1-sample-pick-task@1",
+            "task.g1-dex1-sample-pick-task@1",
+            grasp_skill_call_schema(),
+        ),
+    ] {
+        let is_builtin = store.tasks.get(task_key).is_some_and(|t| {
+            task_key == "g1-dex1-sample-pick-task@1"
+                || t.configuration
+                    .get("dorobot_task_spec")
+                    .and_then(|sp| sp.get("builtin_sample"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+        });
+        if !is_builtin {
+            continue;
+        }
+        if let Some(task) = store.tasks.get_mut(task_key) {
+            if task.conditions.observables.is_null() {
+                task.conditions.observables = default_obs.clone();
+                changed = true;
+            }
+            if task.call_schema != schema {
+                task.call_schema = schema.clone();
+                changed = true;
+            }
+        }
+        if let Some(def) = store.skill_definitions.get_mut(def_key) {
+            if def.call_schema != schema {
+                def.call_schema = schema;
+                changed = true;
+            }
+        }
+    }
+
+    let warehouse_scene_ref = ResourceRef {
+        id: "g1-warehouse-nav-pick".into(),
+        version: 1,
+    };
+    let g1_dev_ref = ResourceRef {
+        id: "g1-dex1-sim-device".into(),
+        version: 1,
+    };
+    let warehouse_grasp_task_ref = ResourceRef {
+        id: "g1-warehouse-grasp-cube".into(),
+        version: 1,
+    };
+    let warehouse_grasp_def_ref = ResourceRef {
+        id: format!("task.{}", warehouse_grasp_task_ref.id),
+        version: 1,
+    };
+    let warehouse_grasp_skill_ref = ResourceRef {
+        id: "skill-g1-warehouse-grasp".into(),
+        version: 1,
+    };
+    if store.scenes.contains_key(&warehouse_scene_ref.key())
+        && store.devices.contains_key(&g1_dev_ref.key())
+    {
+        let g1_sim_contract = store.scenes[&warehouse_scene_ref.key()].contract.clone();
+        if !store.tasks.contains_key(&warehouse_grasp_task_ref.key()) {
+            let desc = "[内置示例] 在仓储场景 pick_zone 抓取红色方块并放入 drop_basket。";
+            let td = TaskDefinition {
+                meta: ResourceMeta {
+                    reference: warehouse_grasp_task_ref.clone(),
+                    name: "G1 仓储红方块抓取".into(),
+                    description: desc.into(),
+                },
+                scene: warehouse_scene_ref.clone(),
+                contract: g1_sim_contract.clone(),
+                call_schema: grasp_skill_call_schema(),
+                conditions: SuccessConditions {
+                    observables: default_obs,
+                    ..SuccessConditions::default()
+                },
+                configuration: serde_json::json!({
+                    "dorobot_task_spec": {
+                        "schema_version": "dorobot.task.spec/v2",
+                        "lifecycle_state": "draft",
+                        "provenance_mode": "sim",
+                        "canonical_profile_id": g1_sim_contract.robot_profile,
+                        "principal_device_ref": g1_dev_ref.key(),
+                        "target_episodes": 20,
+                        "project": "local",
+                        "dataflow_template": "g1_sim_vr_collect.yml",
+                        "abnormal_ratio": 0.0,
+                        "initial_state_desc": desc,
+                        "reset_countdown_sec": 3,
+                        "atomic_steps": [],
+                        "raw_dataset_roots": [],
+                        "archived": false,
+                        "builtin_sample": true,
+                        "source": {"kind": "local"}
+                    }
+                }),
+            };
+            if save_resource(store, RoboticsIntent::SaveTask(td)).is_ok() {
+                changed = true;
+            }
+        }
+        if store
+            .skill_definitions
+            .contains_key(&warehouse_grasp_def_ref.key())
+            && !store
+                .skill_instances
+                .contains_key(&warehouse_grasp_skill_ref.key())
+        {
+            let model_ref = ResourceRef {
+                id: "g1-act-cube-grasp-ckpt".into(),
+                version: 1,
+            };
+            store.skill_instances.insert(
+                warehouse_grasp_skill_ref.key(),
+                SkillInstance {
+                    meta: ResourceMeta {
+                        reference: warehouse_grasp_skill_ref.clone(),
+                        name: "G1 仓储双臂抓取技能".into(),
+                        description: "[内置示例] 能力槽位: manipulation · Profile: unitree_g1_23dof_dex1".into(),
+                    },
+                    definition: warehouse_grasp_def_ref,
+                    device: g1_dev_ref,
+                    model: store
+                        .models
+                        .contains_key(&model_ref.key())
+                        .then_some(model_ref),
+                    enabled: true,
+                    arguments: serde_json::json!({
+                        "capability_slot": "manipulation",
+                        "robot_profile": "unitree_g1_23dof_dex1",
+                        "builtin_sample": true
+                    }),
+                },
+            );
+            store
+                .skill_activation
+                .entry(warehouse_grasp_skill_ref.id.clone())
+                .or_insert(true);
+            changed = true;
+        }
+    }
+
+    if store
+        .skill_instances
+        .contains_key(&warehouse_grasp_skill_ref.key())
+    {
+        if let Some(mut proj) = store
+            .assembly_projects
+            .get("g1-wholebody-warehouse-octos@1")
+            .cloned()
+        {
+            if proj.builtin_sample {
+                let mut updated = false;
+                for bind in &mut proj.skill_slots {
+                    if bind.slot == crate::whole_body::CapabilitySlot::Manipulation
+                        && bind.skill.id == "skill-g1-grasp"
+                    {
+                        bind.skill = warehouse_grasp_skill_ref.clone();
+                        bind.task = Some(warehouse_grasp_task_ref.clone());
+                        updated = true;
+                    }
+                }
+                if updated && save_assembly_project(store, proj).is_ok() {
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Seed SO-101 Nexus tabletop scene & sample task idempotently without bumping seed_version past 2.
+    let so101_dev_ref = ResourceRef {
+        id: "so101-sim-device".into(),
+        version: 1,
+    };
+    let so101_scene_ref = ResourceRef {
+        id: "so101-nexus-tabletop".into(),
+        version: 1,
+    };
+    let so101_task_ref = ResourceRef {
+        id: "so101-nexus-cube-task".into(),
+        version: 1,
+    };
+    if store.devices.contains_key(&so101_dev_ref.key()) {
+        let so101_contract = RobotContract {
+            robot_profile: "so101_follower".into(),
+            base_mode: BaseMode::Fixed,
+            action_schema: "dorobot.so101.pos6.v1".into(),
+            observation_schema: "dorobot.so101.qpos6-rgb1.v1".into(),
+            physics_profile: "nexus.so101.sim.v1".into(),
+            sensor_profile: "dorobot.so101-1cam.v1".into(),
+        };
+        if !store.scenes.contains_key(&so101_scene_ref.key()) {
+            store.scenes.insert(
+                so101_scene_ref.key(),
+                SceneDefinition {
+                    meta: ResourceMeta {
+                        reference: so101_scene_ref.clone(),
+                        name: "SO-101 桌面方块抓放场景 (Nexus)".into(),
+                        description: "[内置示例] DoRobot Nexus 六自由度 SO-101 桌面抓放场景。".into(),
+                    },
+                    principal_device: so101_dev_ref.clone(),
+                    contract: so101_contract.clone(),
+                    simulator: SimulatorBackend::Nexus,
+                    layout: serde_json::json!({
+                        "environment_id": "cube-to-plate",
+                        "nexus_scene_json": "data/so101/cube-to-plate.json",
+                        "instances": []
+                    }),
+                    props: serde_json::json!({
+                        "cameras": ["front_rgb"],
+                        "source": "builtin_sample",
+                        "objects": [
+                            {"id":"red-cube","name":"Red Cube","primitive":"box","position":[0.22,0.0,0.03],"rpy_rad":[0.0,0.0,0.0],"scale":[0.04,0.04,0.04],"color_rgba":[0.90,0.22,0.24,1.0]},
+                            {"id":"target-plate","name":"Plate","primitive":"cylinder","position":[0.22,0.16,0.01],"rpy_rad":[0.0,0.0,0.0],"scale":[0.12,0.12,0.02],"color_rgba":[0.24,0.62,0.86,1.0]}
+                        ]
+                    }),
+                    robot_initial_pose: RobotInitialPose::default(),
+                    builtin_sample: true,
+                },
+            );
+            changed = true;
+        }
+        if store.scenes.contains_key(&so101_scene_ref.key())
+            && !store.tasks.contains_key(&so101_task_ref.key())
+        {
+            let desc = "[内置示例] 使用 SO-101 在 Nexus 仿真中将红色方块抓取并放入目标盘。";
+            let td = TaskDefinition {
+                meta: ResourceMeta {
+                    reference: so101_task_ref.clone(),
+                    name: "SO-101 方块抓放 (Nexus)".into(),
+                    description: desc.into(),
+                },
+                scene: so101_scene_ref.clone(),
+                contract: so101_contract.clone(),
+                call_schema: grasp_skill_call_schema(),
+                conditions: SuccessConditions {
+                    observables: default_task_observables(),
+                    ..SuccessConditions::default()
+                },
+                configuration: serde_json::json!({
+                    "dorobot_task_spec": {
+                        "schema_version": "dorobot.task.spec/v2",
+                        "lifecycle_state": "draft",
+                        "provenance_mode": "sim",
+                        "canonical_profile_id": so101_contract.robot_profile,
+                        "principal_device_ref": so101_dev_ref.key(),
+                        "target_episodes": 10,
+                        "project": "local",
+                        "dataflow_template": "so101_nexus_collect.yml",
+                        "abnormal_ratio": 0.0,
+                        "initial_state_desc": desc,
+                        "reset_countdown_sec": 3,
+                        "atomic_steps": [],
+                        "raw_dataset_roots": [],
+                        "archived": false,
+                        "builtin_sample": true,
+                        "source": {"kind": "local"}
+                    }
+                }),
+            };
+            if save_resource(store, RoboticsIntent::SaveTask(td)).is_ok() {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Idempotently upgrade a store (empty or `seed_version == 1`) to `seed_version == 2`,
+/// filling missing sample robots, scenes (all 3 simulators), tasks, playable dataset,
+/// models, skills, and assembly projects without overwriting any user records.
+pub fn migrate_and_seed_v2(store: &mut ResourceStore, data_root: &std::path::Path) -> bool {
+    if store.seed_version >= 2 {
+        return repair_seeded_v2_wholebody_samples(store);
+    }
+    if store.seed_version == 0
+        && store.devices.is_empty()
+        && store.scenes.is_empty()
+        && store.tasks.is_empty()
+    {
+        seed_default_g1_dex1_resources(store);
+    }
+    for key in [
+        "g1-dex1-tabletop-sim-scene@1",
+        "g1-dex1-tabletop-real-scene@1",
+    ] {
+        if let Some(sc) = store.scenes.get_mut(key) {
+            sc.builtin_sample = true;
+        }
+    }
+    let cameras_g1 = serde_json::json!(["head_rgb", "left_wrist_rgb", "right_wrist_rgb"]);
+    let g1_sim_contract = RobotContract {
+        robot_profile: "unitree_g1_23dof_dex1".into(),
+        base_mode: BaseMode::Fixed,
+        action_schema: "dorobot.g1-23dof-dex1.pos25.v1".into(),
+        observation_schema: "dorobot.g1-23dof-dex1.qpos25-rgb3.v1".into(),
+        physics_profile: "mujoco.g1-dex1.sim.v1".into(),
+        sensor_profile: "dorobot.g1-3cam-rgb.v1".into(),
+    };
+    let g1_walk_contract = RobotContract {
+        robot_profile: "zealot-g1-walk23".into(),
+        base_mode: BaseMode::Floating,
+        action_schema: "dorobot.g1-walk23.cmdvel3.v1".into(),
+        observation_schema: "dorobot.g1-walk23.proprio.v1".into(),
+        physics_profile: "mujoco.g1-walk23.sim.v1".into(),
+        sensor_profile: "dorobot.g1-imu-odom.v1".into(),
+    };
+    let adora_contract = RobotContract {
+        robot_profile: "adora_nano".into(),
+        base_mode: BaseMode::Floating,
+        action_schema: "dorobot.adora-nano.bimanual.v1".into(),
+        observation_schema: "dorobot.adora-nano.rgb2.v1".into(),
+        physics_profile: "nexus.adora-nano.sim.v1".into(),
+        sensor_profile: "dorobot.adora-2cam-rgb.v1".into(),
+    };
+    let so101_contract = RobotContract {
+        robot_profile: "so101_follower".into(),
+        base_mode: BaseMode::Fixed,
+        action_schema: "dorobot.so101.pos6.v1".into(),
+        observation_schema: "dorobot.so101.qpos6-rgb1.v1".into(),
+        physics_profile: "nexus.so101.sim.v1".into(),
+        sensor_profile: "dorobot.so101-1cam.v1".into(),
+    };
+
+    let g1_dev_ref = ResourceRef {
+        id: "g1-dex1-sim-device".into(),
+        version: 1,
+    };
+    let adora_dev_ref = ResourceRef {
+        id: "adora-nano-sim-device".into(),
+        version: 1,
+    };
+    let so101_dev_ref = ResourceRef {
+        id: "so101-sim-device".into(),
+        version: 1,
+    };
+
+    store
+        .devices
+        .entry(g1_dev_ref.key())
+        .or_insert_with(|| DeviceDefinition {
+            meta: ResourceMeta {
+                reference: g1_dev_ref.clone(),
+                name: "Unitree G1 23-DoF + Dex1 (Sim)".into(),
+                description: "Default simulation metadata; requires explicit launch.".into(),
+            },
+            contract: g1_sim_contract.clone(),
+            configuration: serde_json::json!({
+                "cameras": cameras_g1,
+                "physical_device_id": "g1-sim-01",
+                "builtin_sample": true
+            }),
+            readiness: "unloaded".into(),
+        });
+    store
+        .devices
+        .entry(adora_dev_ref.key())
+        .or_insert_with(|| DeviceDefinition {
+            meta: ResourceMeta {
+                reference: adora_dev_ref.clone(),
+                name: "Adora Nano 移动双臂 (Sim)".into(),
+                description: "[内置示例] Adora Nano 仿真本体元数据。".into(),
+            },
+            contract: adora_contract.clone(),
+            configuration: serde_json::json!({
+                "cameras": ["head_rgb", "wrist_rgb"],
+                "physical_device_id": "adora-nano-sim-01",
+                "builtin_sample": true
+            }),
+            readiness: "unloaded".into(),
+        });
+            store
+                .devices
+                .entry(so101_dev_ref.key())
+                .or_insert_with(|| DeviceDefinition {
+                    meta: ResourceMeta {
+                        reference: so101_dev_ref.clone(),
+                        name: "SO-101 桌面机械臂 (Sim)".into(),
+                        description: "[内置示例] SO-101 六自由度桌面仿真本体。".into(),
+                    },
+                    contract: so101_contract.clone(),
+                    configuration: serde_json::json!({
+                        "cameras": ["front_rgb"],
+                        "physical_device_id": "so101-sim-01",
+                        "builtin_sample": true
+                    }),
+                    readiness: "unloaded".into(),
+                });
+
+    let tabletop_scene_ref = ResourceRef {
+        id: "g1-dex1-tabletop-sim-scene".into(),
+        version: 1,
+    };
+    let warehouse_scene_ref = ResourceRef {
+        id: "g1-warehouse-nav-pick".into(),
+        version: 1,
+    };
+    let isaac_scene_ref = ResourceRef {
+        id: "g1-isaac-factory-line".into(),
+        version: 1,
+    };
+    let nexus_scene_ref = ResourceRef {
+        id: "adora-nexus-corridor".into(),
+        version: 1,
+    };
+    let so101_scene_ref = ResourceRef {
+        id: "so101-nexus-tabletop".into(),
+        version: 1,
+    };
+
+    store
+        .scenes
+        .entry(warehouse_scene_ref.key())
+        .or_insert_with(|| SceneDefinition {
+            meta: ResourceMeta {
+                reference: warehouse_scene_ref.clone(),
+                name: "G1 仓储走位抓取场景".into(),
+                description: "[内置示例] 含 pick_zone / drop_zone 航点的 MuJoCo 全身场景。".into(),
+            },
+            principal_device: g1_dev_ref.clone(),
+            contract: g1_sim_contract.clone(),
+            simulator: SimulatorBackend::Mujoco,
+            layout: serde_json::json!({
+                "environment_id": "g1-warehouse-nav-pick",
+                "waypoints": {
+                    "home": [0.0, 0.0, 0.0],
+                    "pick_zone": [1.2, 0.35, 0.0],
+                    "drop_zone": [1.2, -0.55, 0.0]
+                },
+                "instances": []
+            }),
+            props: serde_json::json!({
+                "cameras": cameras_g1,
+                "source": "builtin_sample",
+                "objects": [
+                    {"id":"table-pick","name":"Pick Table","primitive":"table","position":[1.55,0.35,0.38],"rpy_rad":[0.0,0.0,0.0],"scale":[0.6,0.9,0.76],"color_rgba":[0.62,0.48,0.34,1.0]},
+                    {"id":"red-cube","name":"Red Cube","primitive":"box","position":[1.48,0.32,0.82],"rpy_rad":[0.0,0.0,0.2],"scale":[0.08,0.08,0.08],"color_rgba":[0.90,0.22,0.24,1.0]},
+                    {"id":"drop-basket","name":"Drop Basket","primitive":"box","position":[1.52,-0.55,0.42],"rpy_rad":[0.0,0.0,0.0],"scale":[0.28,0.28,0.16],"color_rgba":[0.24,0.62,0.42,1.0]}
+                ]
+            }),
+            robot_initial_pose: RobotInitialPose::default(),
+            builtin_sample: true,
+        });
+    store
+        .scenes
+        .entry(isaac_scene_ref.key())
+        .or_insert_with(|| SceneDefinition {
+            meta: ResourceMeta {
+                reference: isaac_scene_ref.clone(),
+                name: "G1 产线分拣场景 (DSIM)".into(),
+                description: "[内置示例] DSIM / Isaac Sim 产线分拣示例场景。".into(),
+            },
+            principal_device: g1_dev_ref.clone(),
+            contract: g1_sim_contract.clone(),
+            simulator: SimulatorBackend::DsimIsaac,
+            layout: serde_json::json!({"environment_id": "g1-isaac-factory-line", "instances": []}),
+            props: serde_json::json!({
+                "cameras": cameras_g1,
+                "source": "builtin_sample",
+                "objects": [
+                    {"id":"conveyor","name":"Conveyor","primitive":"table","position":[0.9,0.0,0.38],"rpy_rad":[0.0,0.0,0.0],"scale":[0.7,1.4,0.76],"color_rgba":[0.34,0.40,0.48,1.0]},
+                    {"id":"part-a","name":"Part A","primitive":"cylinder","position":[0.82,0.18,0.82],"rpy_rad":[0.0,0.0,0.0],"scale":[0.07,0.07,0.10],"color_rgba":[0.22,0.52,0.92,1.0]}
+                ]
+            }),
+            robot_initial_pose: RobotInitialPose::default(),
+            builtin_sample: true,
+        });
+    store
+        .scenes
+        .entry(nexus_scene_ref.key())
+        .or_insert_with(|| SceneDefinition {
+            meta: ResourceMeta {
+                reference: nexus_scene_ref.clone(),
+                name: "Adora 走廊巡检场景 (Nexus)".into(),
+                description: "[内置示例] DoRobot Nexus 走廊巡检示例场景。".into(),
+            },
+            principal_device: adora_dev_ref.clone(),
+            contract: adora_contract,
+            simulator: SimulatorBackend::Nexus,
+            layout: serde_json::json!({"environment_id": "adora-nexus-corridor", "instances": []}),
+            props: serde_json::json!({
+                "cameras": ["head_rgb", "wrist_rgb"],
+                "source": "builtin_sample",
+                "objects": [
+                    {"id":"marker-post","name":"Waypoint Post","primitive":"cylinder","position":[1.8,0.4,0.5],"rpy_rad":[0.0,0.0,0.0],"scale":[0.12,0.12,1.0],"color_rgba":[0.25,0.68,0.88,1.0]}
+                ]
+            }),
+            robot_initial_pose: RobotInitialPose::default(),
+            builtin_sample: true,
+        });
+    store
+        .scenes
+        .entry(so101_scene_ref.key())
+        .or_insert_with(|| SceneDefinition {
+            meta: ResourceMeta {
+                reference: so101_scene_ref.clone(),
+                name: "SO-101 桌面方块抓放场景 (Nexus)".into(),
+                description: "[内置示例] DoRobot Nexus 六自由度 SO-101 桌面抓放场景。".into(),
+            },
+            principal_device: so101_dev_ref.clone(),
+            contract: so101_contract.clone(),
+            simulator: SimulatorBackend::Nexus,
+            layout: serde_json::json!({
+                "environment_id": "cube-to-plate",
+                "nexus_scene_json": "data/so101/cube-to-plate.json",
+                "instances": []
+            }),
+            props: serde_json::json!({
+                "cameras": ["front_rgb"],
+                "source": "builtin_sample",
+                "objects": [
+                    {"id":"red-cube","name":"Red Cube","primitive":"box","position":[0.22,0.0,0.03],"rpy_rad":[0.0,0.0,0.0],"scale":[0.04,0.04,0.04],"color_rgba":[0.90,0.22,0.24,1.0]},
+                    {"id":"target-plate","name":"Plate","primitive":"cylinder","position":[0.22,0.16,0.01],"rpy_rad":[0.0,0.0,0.0],"scale":[0.12,0.12,0.02],"color_rgba":[0.24,0.62,0.86,1.0]}
+                ]
+            }),
+            robot_initial_pose: RobotInitialPose::default(),
+            builtin_sample: true,
+        });
+
+    let pick_task_ref = ResourceRef {
+        id: "g1-dex1-sample-pick-task".into(),
+        version: 1,
+    };
+    let warehouse_grasp_task_ref = ResourceRef {
+        id: "g1-warehouse-grasp-cube".into(),
+        version: 1,
+    };
+    let walk_place_task_ref = ResourceRef {
+        id: "g1-walk-and-place-box".into(),
+        version: 1,
+    };
+    let loco_task_ref = ResourceRef {
+        id: "g1-locomotion-stand-walk".into(),
+        version: 1,
+    };
+    let so101_task_ref = ResourceRef {
+        id: "so101-nexus-cube-task".into(),
+        version: 1,
+    };
+    let default_obs = default_task_observables();
+
+    for (tref, name, desc, scene_ref, contract, template, call_schema) in [
+        (
+            walk_place_task_ref.clone(),
+            "G1 仓储走位与双臂放置",
+            "[内置示例] 导航走位至 pick_zone 并完成双臂箱体抓取放置。",
+            warehouse_scene_ref.clone(),
+            g1_sim_contract.clone(),
+            "g1_sim_vr_collect.yml",
+            nav_skill_call_schema(),
+        ),
+        (
+            loco_task_ref.clone(),
+            "G1 23-DoF 站立与稳态行走 (RL)",
+            "[内置示例] 浮动基座行走策略强化学习示例任务。",
+            warehouse_scene_ref.clone(),
+            g1_walk_contract.clone(),
+            "g1_walk23_rl.yml",
+            loco_skill_call_schema(),
+        ),
+        (
+            warehouse_grasp_task_ref.clone(),
+            "G1 仓储红方块抓取",
+            "[内置示例] 在仓储场景 pick_zone 抓取红色方块并放入 drop_basket。",
+            warehouse_scene_ref.clone(),
+            g1_sim_contract.clone(),
+            "g1_sim_vr_collect.yml",
+            grasp_skill_call_schema(),
+        ),
+    ] {
+        if !store.tasks.contains_key(&tref.key()) {
+            let td = TaskDefinition {
+                meta: ResourceMeta {
+                    reference: tref.clone(),
+                    name: name.into(),
+                    description: desc.into(),
+                },
+                scene: scene_ref,
+                contract: contract.clone(),
+                call_schema,
+                conditions: SuccessConditions {
+                    observables: default_obs.clone(),
+                    ..SuccessConditions::default()
+                },
+                configuration: serde_json::json!({
+                    "dorobot_task_spec": {
+                        "schema_version": "dorobot.task.spec/v2",
+                        "lifecycle_state": "draft",
+                        "provenance_mode": "sim",
+                        "canonical_profile_id": contract.robot_profile,
+                        "principal_device_ref": g1_dev_ref.key(),
+                        "target_episodes": 20,
+                        "project": "local",
+                        "dataflow_template": template,
+                        "abnormal_ratio": 0.0,
+                        "initial_state_desc": desc,
+                        "reset_countdown_sec": 3,
+                        "atomic_steps": [],
+                        "raw_dataset_roots": [],
+                        "archived": false,
+                        "builtin_sample": true,
+                        "source": {"kind": "local"}
+                    }
+                }),
+            };
+            let _ = save_resource(store, RoboticsIntent::SaveTask(td));
+        }
+    }
+
+    let _ = so101_task_ref;
+    // Also ensure SO-101 Nexus sample task exists bound to so101-sim-device@1.
+    if !store.tasks.contains_key("so101-nexus-cube-task@1")
+        && store.scenes.contains_key(&so101_scene_ref.key())
+    {
+        let desc = "[内置示例] 使用 SO-101 在 Nexus 仿真中将红色方块抓取并放入目标盘。";
+        let td = TaskDefinition {
+            meta: ResourceMeta {
+                reference: ResourceRef {
+                    id: "so101-nexus-cube-task".into(),
+                    version: 1,
+                },
+                name: "SO-101 方块抓放 (Nexus)".into(),
+                description: desc.into(),
+            },
+            scene: so101_scene_ref.clone(),
+            contract: so101_contract.clone(),
+            call_schema: grasp_skill_call_schema(),
+            conditions: SuccessConditions {
+                observables: default_obs.clone(),
+                ..SuccessConditions::default()
+            },
+            configuration: serde_json::json!({
+                "dorobot_task_spec": {
+                    "schema_version": "dorobot.task.spec/v2",
+                    "lifecycle_state": "draft",
+                    "provenance_mode": "sim",
+                    "canonical_profile_id": so101_contract.robot_profile,
+                    "principal_device_ref": so101_dev_ref.key(),
+                    "target_episodes": 10,
+                    "project": "local",
+                    "dataflow_template": "so101_nexus_collect.yml",
+                    "abnormal_ratio": 0.0,
+                    "initial_state_desc": desc,
+                    "reset_countdown_sec": 3,
+                    "atomic_steps": [],
+                    "raw_dataset_roots": [],
+                    "archived": false,
+                    "builtin_sample": true,
+                    "source": {"kind": "local"}
+                }
+            }),
+        };
+        let _ = save_resource(store, RoboticsIntent::SaveTask(td));
+    }
+
+    // Ensure auto skill_definition exists for g1-dex1-sample-pick-task@1 too.
+    let pick_skill_def_ref = ResourceRef {
+        id: format!("task.{}", pick_task_ref.id),
+        version: pick_task_ref.version,
+    };
+    if store.tasks.contains_key(&pick_task_ref.key())
+        && !store.skill_definitions.contains_key(&pick_skill_def_ref.key())
+    {
+        store.skill_definitions.insert(
+            pick_skill_def_ref.key(),
+            SkillDefinition {
+                meta: ResourceMeta {
+                    reference: pick_skill_def_ref.clone(),
+                    name: "G1 Dex1 桌面抓取定义".into(),
+                    description: "[内置示例] 桌面抓取任务能力定义。".into(),
+                },
+                task: pick_task_ref.clone(),
+                call_schema: grasp_skill_call_schema(),
+                contract: g1_sim_contract.clone(),
+            },
+        );
+    }
+
+    // Playable builtin sample dataset (3 episodes x 45 frames x 3 RGB cameras + 25-DoF parquet).
+    if data_root.is_absolute() {
+        let ds_ref = ResourceRef {
+            id: "g1-cube-grasp-sample-ds".into(),
+            version: 1,
+        };
+        let ds_root = data_root.join("builtin_samples").join("g1-cube-grasp-sample-ds");
+        if write_builtin_sample_dataset(&ds_root).is_ok() {
+            store
+                .datasets
+                .entry(ds_ref.key())
+                .or_insert_with(|| DatasetRecord {
+                    meta: ResourceMeta {
+                        reference: ds_ref.clone(),
+                        name: "G1 桌面抓取示例数据集 (3ep/135f)".into(),
+                        description: "[内置示例 · OFFLINE_MOCK] 合成多视角 PNG + 平滑 25 维关节轨迹，开箱即可拖拽回放。".into(),
+                    },
+                    task: pick_task_ref.clone(),
+                    contract: g1_sim_contract.clone(),
+                    path: ds_root,
+                    episodes: 3,
+                    validation: "builtin_sample".into(),
+                });
+        }
+    }
+
+    // Sample models & capability-slotted skill instances.
+    let model_specs = [
+        (
+            "g1-act-cube-grasp-ckpt",
+            "ACT 桌面抓放示例模型",
+            pick_task_ref.clone(),
+            g1_sim_contract.clone(),
+            "act",
+            serde_json::json!({
+                "builtin_sample": true,
+                "provenance": "builtin_sample",
+                "evidence_tier": "OFFLINE_MOCK",
+                "provider": "act",
+                "task": pick_task_ref,
+                "final_loss": 0.0412,
+                "sha256": sha256_hex("dorobot:builtin_sample:g1-act-cube-grasp-ckpt@1")
+            }),
+            Some(5000u64),
+        ),
+        (
+            "g1-walk23-ppo-policy",
+            "G1 Walk23 走路 RL 示例策略",
+            loco_task_ref.clone(),
+            g1_walk_contract.clone(),
+            "rl_ppo",
+            serde_json::json!({
+                "builtin_sample": true,
+                "provenance": "builtin_sample",
+                "evidence_tier": "OFFLINE_MOCK",
+                "provider": "zealot-g1-walk23",
+                "task": loco_task_ref,
+                "reward_mean": 18.6,
+                "sha256": sha256_hex("dorobot:builtin_sample:g1-walk23-ppo-policy@1")
+            }),
+            Some(2000u64),
+        ),
+        (
+            "g1-nav-waypoint-ctrl",
+            "G1 定位导航控制器示例",
+            walk_place_task_ref.clone(),
+            g1_sim_contract.clone(),
+            "navigation",
+            serde_json::json!({
+                "builtin_sample": true,
+                "provenance": "builtin_sample",
+                "evidence_tier": "OFFLINE_MOCK",
+                "provider": "g1_nav_v2",
+                "task": walk_place_task_ref,
+                "sha256": sha256_hex("dorobot:builtin_sample:g1-nav-waypoint-ctrl@1")
+            }),
+            None,
+        ),
+    ];
+    for (mid, mname, _tref, contract, arch, prov, step) in model_specs {
+        let mref = ResourceRef {
+            id: mid.into(),
+            version: 1,
+        };
+        let model_path = if data_root.is_absolute() {
+            data_root.join("builtin_samples/models").join(mid)
+        } else {
+            PathBuf::from(format!("builtin_samples/models/{mid}"))
+        };
+        store
+            .models
+            .entry(mref.key())
+            .or_insert_with(|| ModelRecord {
+                meta: ResourceMeta {
+                    reference: mref,
+                    name: mname.into(),
+                    description: format!("[内置示例 · OFFLINE_MOCK] {arch} 示例模型元数据。"),
+                },
+                contract,
+                path: model_path,
+                source_job: Some("builtin_sample_seed".into()),
+                training_step: step,
+                provenance: prov,
+            });
+    }
+
+    let skill_defs_and_insts = [
+        (
+            "skill-g1-walk23",
+            "G1 走路 RL 技能",
+            ResourceRef {
+                id: format!("task.{}", loco_task_ref.id),
+                version: 1,
+            },
+            ResourceRef {
+                id: "g1-walk23-ppo-policy".into(),
+                version: 1,
+            },
+            "locomotion",
+            "zealot-g1-walk23",
+        ),
+        (
+            "skill-g1-nav",
+            "G1 定位导航技能",
+            ResourceRef {
+                id: format!("task.{}", walk_place_task_ref.id),
+                version: 1,
+            },
+            ResourceRef {
+                id: "g1-nav-waypoint-ctrl".into(),
+                version: 1,
+            },
+            "navigation",
+            "g1_nav_v2",
+        ),
+        (
+            "skill-g1-grasp",
+            "G1 双臂抓取技能",
+            pick_skill_def_ref,
+            ResourceRef {
+                id: "g1-act-cube-grasp-ckpt".into(),
+                version: 1,
+            },
+            "manipulation",
+            "unitree_g1_23dof_dex1",
+        ),
+        (
+            "skill-g1-warehouse-grasp",
+            "G1 仓储双臂抓取技能",
+            ResourceRef {
+                id: format!("task.{}", warehouse_grasp_task_ref.id),
+                version: 1,
+            },
+            ResourceRef {
+                id: "g1-act-cube-grasp-ckpt".into(),
+                version: 1,
+            },
+            "manipulation",
+            "unitree_g1_23dof_dex1",
+        ),
+    ];
+    for (sid, sname, def_ref, model_ref, slot_name, profile) in skill_defs_and_insts {
+        let sref = ResourceRef {
+            id: sid.into(),
+            version: 1,
+        };
+        if store.skill_definitions.contains_key(&def_ref.key()) {
+            store
+                .skill_instances
+                .entry(sref.key())
+                .or_insert_with(|| SkillInstance {
+                    meta: ResourceMeta {
+                        reference: sref.clone(),
+                        name: sname.into(),
+                        description: format!("[内置示例] 能力槽位: {slot_name} · Profile: {profile}"),
+                    },
+                    definition: def_ref,
+                    device: g1_dev_ref.clone(),
+                    model: store.models.contains_key(&model_ref.key()).then_some(model_ref),
+                    enabled: true,
+                    arguments: serde_json::json!({
+                        "capability_slot": slot_name,
+                        "robot_profile": profile,
+                        "builtin_sample": true
+                    }),
+                });
+            store.skill_activation.entry(sid.into()).or_insert(true);
+        }
+    }
+
+    // Sample Assembly Projects (auto-materializing backing AgentDefinitions).
+    let ap_warehouse_ref = ResourceRef {
+        id: "g1-wholebody-warehouse-octos".into(),
+        version: 1,
+    };
+    if !store.assembly_projects.contains_key(&ap_warehouse_ref.key())
+        && store.scenes.contains_key(&warehouse_scene_ref.key())
+    {
+        let mut slots = Vec::new();
+        for (slot, sid, tref, mref) in [
+            (
+                crate::whole_body::CapabilitySlot::Locomotion,
+                "skill-g1-walk23",
+                Some(loco_task_ref.clone()),
+                Some(ResourceRef { id: "g1-walk23-ppo-policy".into(), version: 1 }),
+            ),
+            (
+                crate::whole_body::CapabilitySlot::Navigation,
+                "skill-g1-nav",
+                Some(walk_place_task_ref.clone()),
+                Some(ResourceRef { id: "g1-nav-waypoint-ctrl".into(), version: 1 }),
+            ),
+            (
+                crate::whole_body::CapabilitySlot::Manipulation,
+                "skill-g1-warehouse-grasp",
+                Some(warehouse_grasp_task_ref),
+                Some(ResourceRef { id: "g1-act-cube-grasp-ckpt".into(), version: 1 }),
+            ),
+        ] {
+            let sr = ResourceRef { id: sid.into(), version: 1 };
+            if store.skill_instances.contains_key(&sr.key()) {
+                slots.push(AssemblySkillSlotBinding {
+                    slot,
+                    skill: sr,
+                    task: tref,
+                    model: mref,
+                });
+            }
+        }
+        let proj = AssemblyProject {
+            meta: ResourceMeta {
+                reference: ap_warehouse_ref,
+                name: "G1 仓储全身协作 (Octos + 本地小模型)".into(),
+                description: "[内置示例] 预绑走路 RL / 定位导航 / 双臂抓取三槽位与全部 5 项只读传感器。".into(),
+            },
+            robot: AssemblyRobotBinding::SimDevice {
+                device: g1_dev_ref.clone(),
+            },
+            scene: warehouse_scene_ref,
+            skill_slots: slots,
+            extra_skills: Vec::new(),
+            llm: AssemblyLlmConfig {
+                provider: "local".into(),
+                base_url: "http://127.0.0.1:11434/v1".into(),
+                model: "qwen2.5:3b-instruct".into(),
+                api_key_env: None,
+                maximum_tool_rounds: 8,
+                timeout_seconds: 60,
+                allowed_safety_tier: "safe_motion".into(),
+                system_prompt: "你是 G1 机器人装配调度助手。请先使用只读传感器查询当前位姿和航点，再按顺序调用导航、确认静止后调用抓取技能。".into(),
+            },
+            sensor_bus: AssemblySensorBusConfig::default(),
+            backing_agent: None,
+            default_prompt: "先读取当前位姿与场景航点，导航走到 pick_zone，确认静止后抓取红色方块".into(),
+            builtin_sample: true,
+        };
+        let _ = save_assembly_project(store, proj);
+    }
+
+    let ap_tabletop_ref = ResourceRef {
+        id: "g1-tabletop-pick-inspect".into(),
+        version: 1,
+    };
+    if !store.assembly_projects.contains_key(&ap_tabletop_ref.key())
+        && store.scenes.contains_key(&tabletop_scene_ref.key())
+    {
+        let mut slots = Vec::new();
+        let grasp_ref = ResourceRef {
+            id: "skill-g1-grasp".into(),
+            version: 1,
+        };
+        if store.skill_instances.contains_key(&grasp_ref.key()) {
+            slots.push(AssemblySkillSlotBinding {
+                slot: crate::whole_body::CapabilitySlot::Manipulation,
+                skill: grasp_ref,
+                task: Some(pick_task_ref),
+                model: Some(ResourceRef {
+                    id: "g1-act-cube-grasp-ckpt".into(),
+                    version: 1,
+                }),
+            });
+        }
+        let proj = AssemblyProject {
+            meta: ResourceMeta {
+                reference: ap_tabletop_ref,
+                name: "G1 桌面巡检与抓取".into(),
+                description: "[内置示例] 桌面场景 + 多相机只读感知 + 双臂抓取技能装配项目。".into(),
+            },
+            robot: AssemblyRobotBinding::SimDevice {
+                device: g1_dev_ref,
+            },
+            scene: tabletop_scene_ref,
+            skill_slots: slots,
+            extra_skills: Vec::new(),
+            llm: AssemblyLlmConfig {
+                provider: "local".into(),
+                base_url: "http://127.0.0.1:11434/v1".into(),
+                model: "qwen2.5:3b-instruct".into(),
+                api_key_env: None,
+                maximum_tool_rounds: 6,
+                timeout_seconds: 60,
+                allowed_safety_tier: "safe_motion".into(),
+                system_prompt: "检查桌面相机关键帧与夹爪状态，再规划执行红方块抓取。".into(),
+            },
+            sensor_bus: AssemblySensorBusConfig::default(),
+            backing_agent: None,
+            default_prompt: "检查桌面相机关键帧与夹爪状态，规划并执行桌面红方块抓取".into(),
+            builtin_sample: true,
+        };
+        let _ = save_assembly_project(store, proj);
+    }
+
+    store.seed_version = 2;
+    true
+}
+
 fn run_service(
     config: RuntimeConfig,
     mut state: RoboticsSnapshot,
@@ -1402,8 +3407,10 @@ fn run_service(
     outgoing: mpsc::Sender<RoboticsSnapshot>,
     shutdown: Arc<AtomicBool>,
 ) {
+    let state_path = config.data_root.join("state.json");
+    let fresh_cold_start = config.data_root.is_absolute() && !state_path.exists();
     if let Ok(bytes) = if config.data_root.is_absolute() {
-        std::fs::read(config.data_root.join("state.json"))
+        std::fs::read(&state_path)
     } else {
         Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1443,6 +3450,14 @@ fn run_service(
             Err(error) => state.status = format!("Cannot read robotics resource store: {error}"),
         }
     }
+    let _ = fresh_cold_start;
+    if config.data_root.is_absolute()
+        && migrate_and_seed_v2(&mut state.resources, &config.data_root)
+    {
+        if let Err(error) = persist(&config, &state) {
+            state.status = format!("Cannot persist seed v2 default resources: {error}");
+        }
+    }
     let before_activation = state.resources.skill_activation.clone();
     state.resources.initialize_skill_activation();
     if state.resources.skill_activation != before_activation {
@@ -1465,6 +3480,7 @@ fn run_service(
     }
     let _ = outgoing.send(state.clone());
     let mut supervisor: Option<Supervisor> = None;
+    let mut handoff_guard = crate::whole_body::CapabilityHandoffGuard::default();
     let (asset_tx, asset_rx) = mpsc::channel::<Result<RobotAsset, String>>();
     let mut asset_thread: Option<std::thread::JoinHandle<()>> = None;
     let mut generation = SystemTime::now()
@@ -1505,13 +3521,21 @@ fn run_service(
             match runtime.poll() {
                 Ok((events, exit)) => {
                     for event in events {
+                        let event_job_id = event.job_id.clone();
                         if let Err(error) = apply_event(&mut state, event) {
                             state.status = error;
+                        } else if state
+                            .jobs
+                            .get(&event_job_id)
+                            .is_some_and(|j| j.phase.terminal())
+                        {
+                            handoff_guard.release_slot(now_unix_ns());
                         }
                         changed = true;
                     }
                     if let Some(reason) = exit {
                         runtime_stopped(&mut state, &reason, runtime.shutdown_confirmed());
+                        handoff_guard.release_slot(now_unix_ns());
                         supervisor = None;
                         changed = true;
                     }
@@ -1519,8 +3543,15 @@ fn run_service(
                 Err(error) => {
                     let (events, close_error) = runtime.close();
                     for event in events {
+                        let event_job_id = event.job_id.clone();
                         if let Err(reason) = apply_event(&mut state, event) {
                             state.status = reason;
+                        } else if state
+                            .jobs
+                            .get(&event_job_id)
+                            .is_some_and(|j| j.phase.terminal())
+                        {
+                            handoff_guard.release_slot(now_unix_ns());
                         }
                     }
                     let confirmed = runtime.shutdown_confirmed();
@@ -1529,6 +3560,7 @@ fn run_service(
                         close_error.as_deref().unwrap_or(&error),
                         confirmed,
                     );
+                    handoff_guard.release_slot(now_unix_ns());
                     if confirmed {
                         supervisor = None;
                     }
@@ -1550,10 +3582,98 @@ fn run_service(
                             state.status="Robot import queued / 机器人已提交导入".into(); Ok(())
                         }
                     }
+                    RoboticsIntent::SetTaskArchived { task, archived } => {
+                        let key = task.key();
+                        if !state.resources.tasks.contains_key(&key) {
+                            Err(format!("Unknown task version {key}"))
+                        } else {
+                            if archived {
+                                state.resources.archived_tasks.insert(key.clone());
+                            } else {
+                                state.resources.archived_tasks.remove(&key);
+                            }
+                            state.status = if archived {
+                                format!("Task {key} archived / 任务已归档")
+                            } else {
+                                format!("Task {key} restored / 任务已恢复")
+                            };
+                            Ok(())
+                        }
+                    }
+                    RoboticsIntent::DeleteTask { task } => {
+                        delete_task(&mut state, &task).map(|()| {
+                            state.status = format!("Task {} deleted / 任务已删除", task.key());
+                        })
+                    }
                     RoboticsIntent::SetRobotArchived {asset,archived} => {
                         if !state.resources.robot_assets.contains_key(&asset.key()){Err("Unknown robot version".into())}
                         else {if archived{state.resources.archived_robot_assets.insert(asset.key());}else{state.resources.archived_robot_assets.remove(&asset.key());}
                             state.status=if archived{"Robot version archived; all files, configurations and historical task references retained / 机器人版本已归档，文件、配置及历史引用全部保留"}else{"Robot version restored / 机器人版本已恢复"}.into();Ok(())}
+                    }
+                    RoboticsIntent::DeleteRobotAsset { asset } => {
+                        delete_robot_asset(&mut state, &asset).map(|()| {
+                            state.status = format!("Robot {} deleted / 本体版本已删除", asset.key());
+                        })
+                    }
+                    RoboticsIntent::UpdateRobotAssetMeta { asset, name, profile_id } => {
+                        update_robot_asset_meta(&mut state, &asset, name, profile_id).map(|()| {
+                            state.status = format!("Robot {} metadata updated / 本体元信息已更新", asset.key());
+                        })
+                    }
+                    RoboticsIntent::SetSceneArchived { scene, archived } => {
+                        let key = scene.key();
+                        if !state.resources.scenes.contains_key(&key) {
+                            Err(format!("Unknown scene version {key}"))
+                        } else {
+                            if archived {
+                                state.resources.archived_scenes.insert(key.clone());
+                            } else {
+                                state.resources.archived_scenes.remove(&key);
+                            }
+                            state.status = if archived {
+                                format!("Scene {key} archived / 场景已归档")
+                            } else {
+                                format!("Scene {key} restored / 场景已恢复")
+                            };
+                            Ok(())
+                        }
+                    }
+                    RoboticsIntent::DeleteScene { scene } => {
+                        delete_scene(&mut state, &scene).map(|()| {
+                            state.status = format!("Scene {} deleted / 场景已删除", scene.key());
+                        })
+                    }
+                    RoboticsIntent::SaveAssemblyProject(project) => {
+                        let key = project.meta.reference.key();
+                        save_assembly_project(&mut state.resources, project).map(|()| {
+                            state.status = format!("Assembly project {key} saved / 装配项目已保存");
+                        })
+                    }
+                    RoboticsIntent::SetAssemblyProjectArchived { project, archived } => {
+                        let key = project.key();
+                        if !state.resources.assembly_projects.contains_key(&key) {
+                            Err(format!("Unknown assembly project {key}"))
+                        } else {
+                            if archived {
+                                state.resources.archived_assembly_projects.insert(key.clone());
+                            } else {
+                                state.resources.archived_assembly_projects.remove(&key);
+                            }
+                            state.status = if archived {
+                                format!("Assembly project {key} archived / 装配项目已归档")
+                            } else {
+                                format!("Assembly project {key} restored / 装配项目已恢复")
+                            };
+                            Ok(())
+                        }
+                    }
+                    RoboticsIntent::DeleteAssemblyProject { project } => {
+                        delete_assembly_project(&mut state.resources, &project).map(|()| {
+                            state.status = format!(
+                                "Assembly project {} deleted / 装配项目已删除",
+                                project.key()
+                            );
+                        })
                     }
                     RoboticsIntent::Refresh => {
                         state.worker_available = worker_configured(&config);
@@ -1561,6 +3681,7 @@ fn run_service(
                         Ok(())
                     }
                     RoboticsIntent::StopJob(id) => {
+                        handoff_guard.release_slot(now_unix_ns());
                         send_control(&mut supervisor, &mut state, &id, JobControl::Cancel)
                     }
                     RoboticsIntent::ControlJob { job_id, control } => {
@@ -1594,6 +3715,13 @@ fn run_service(
                                     .find_map(|robot| state.controller_owners.get(robot));
                                 if let Some(owner) = conflict {
                                     Err(format!("Robot controller is owned by {owner}"))
+                                } else if let Err(error) = enforce_whole_body_handoff(
+                                    &state.resources,
+                                    &request,
+                                    &mut handoff_guard,
+                                    now_unix_ns(),
+                                ) {
+                                    Err(error)
                                 } else {
                                     let available = state.worker_available;
                                     let job = JobRecord {
@@ -1679,6 +3807,7 @@ fn run_service(
                                                 job.message = error;
                                             }
                                             state.controller_owners.retain(|_, owner| owner != &id);
+                                            handoff_guard.release_slot(now_unix_ns());
                                         }
                                     }
                                     state.status =
@@ -1882,8 +4011,11 @@ mod tests {
                 meta: meta("table"),
                 principal_device: meta("g1").reference,
                 contract: contract(),
+                simulator: SimulatorBackend::Mujoco,
                 layout: Value::Null,
                 props: Value::Null,
+                robot_initial_pose: RobotInitialPose::default(),
+                builtin_sample: false,
             }),
         )
         .unwrap();
@@ -3177,5 +5309,783 @@ mod tests {
         assert_eq!(parsed_vla.provenance["execution"]["source_n_action_steps"], 10);
         assert_eq!(parsed_vla.training_step, Some(1500));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cold_start_seeds_unloaded_g1_dex1_defaults_idempotently_without_readding_deleted_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = RuntimeConfig::default();
+        cfg.data_root = dir.path().to_path_buf();
+        cfg.worker_program = None;
+
+        // First cold start on empty directory upgrades idempotently to seed_version = 2.
+        let mut svc = RoboticsService::new(cfg.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while svc.state.resources.seed_version < 2 && std::time::Instant::now() < deadline {
+            svc.poll();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(svc.state.resources.seed_version, 2);
+        assert!(svc.state.resources.devices.len() >= 4);
+        assert!(svc.state.resources.scenes.len() >= 5);
+        assert!(svc.state.resources.tasks.len() >= 3);
+        assert!(svc.state.resources.datasets.len() >= 1);
+        assert!(svc.state.resources.models.len() >= 3);
+        assert!(svc.state.resources.assembly_projects.len() >= 2);
+        assert!(svc
+            .state
+            .resources
+            .devices
+            .values()
+            .all(|d| d.readiness == "unloaded"));
+        assert!(svc.state.resources.scenes.contains_key("g1-dex1-tabletop-sim-scene@1"));
+        assert!(svc.state.resources.scenes.contains_key("g1-dex1-tabletop-real-scene@1"));
+        assert!(svc.state.resources.tasks.contains_key("g1-dex1-sample-pick-task@1"));
+        svc.shutdown();
+
+        // Simulate user deleting the starter task and persisting state.json.
+        let state_path = dir.path().join("state.json");
+        let mut saved: RoboticsSnapshot =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        saved.resources.tasks.remove("g1-dex1-sample-pick-task@1");
+        std::fs::write(&state_path, serde_json::to_vec_pretty(&saved).unwrap()).unwrap();
+
+        // Restart must NOT re-inject the deleted task.
+        let mut restarted = RoboticsService::new(cfg);
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while restarted.state.resources.seed_version < 2 && std::time::Instant::now() < deadline2 {
+            restarted.poll();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(restarted.state.resources.seed_version, 2);
+        assert!(!restarted.state.resources.tasks.contains_key("g1-dex1-sample-pick-task@1"));
+        assert!(!migrate_and_seed_v2(&mut restarted.state.resources, dir.path()));
+        restarted.shutdown();
+    }
+
+    #[test]
+    fn red_green_m1_simulator_compat_seed_v2_and_assembly_project_gate_c() {
+        // Legacy SceneDefinition JSON without `simulator` defaults to Mujoco.
+        let legacy_json = serde_json::json!({
+            "meta": {"reference": {"id": "old-scene", "version": 1}, "name": "Old", "description": ""},
+            "principal_device": {"id": "g1", "version": 1},
+            "contract": {
+                "robot_profile": "unitree_g1_23dof_dex1",
+                "base_mode": "fixed",
+                "action_schema": "a",
+                "observation_schema": "o",
+                "physics_profile": "p",
+                "sensor_profile": "s"
+            },
+            "layout": {},
+            "props": {}
+        });
+        let legacy: SceneDefinition = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.simulator, SimulatorBackend::Mujoco);
+        assert!(!legacy.builtin_sample);
+
+        // Migrate a v1 store containing a custom user task -> preserves user task and seeds all 6 lists.
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ResourceStore::default();
+        assert!(seed_default_g1_dex1_resources(&mut store));
+        let custom_ref = ResourceRef { id: "user-custom-task".into(), version: 1 };
+        store.tasks.insert(
+            custom_ref.key(),
+            TaskDefinition {
+                meta: ResourceMeta {
+                    reference: custom_ref.clone(),
+                    name: "User Custom".into(),
+                    description: String::new(),
+                },
+                scene: ResourceRef { id: "g1-dex1-tabletop-sim-scene".into(), version: 1 },
+                contract: store.scenes["g1-dex1-tabletop-sim-scene@1"].contract.clone(),
+                call_schema: serde_json::json!({"type":"object"}),
+                conditions: SuccessConditions::default(),
+                configuration: Value::Null,
+            },
+        );
+        assert!(migrate_and_seed_v2(&mut store, dir.path()));
+        assert_eq!(store.seed_version, 2);
+        assert!(store.tasks.contains_key(&custom_ref.key()));
+        assert_eq!(
+            store.scenes["g1-isaac-factory-line@1"].simulator,
+            SimulatorBackend::DsimIsaac
+        );
+        assert_eq!(
+            store.scenes["adora-nexus-corridor@1"].simulator,
+            SimulatorBackend::Nexus
+        );
+        assert!(store.scenes["g1-warehouse-nav-pick@1"].builtin_sample);
+        assert!(store.assembly_projects.contains_key("g1-wholebody-warehouse-octos@1"));
+        assert!(store.agents.contains_key("agent.g1-wholebody-warehouse-octos@1"));
+
+        // Playable builtin dataset loads cleanly through LeRobotDataset + contains valid PNG frames.
+        let ds_rec = &store.datasets["g1-cube-grasp-sample-ds@1"];
+        let ds = crate::data::LeRobotDataset::open(&ds_rec.path).unwrap();
+        assert_eq!(ds.info.total_episodes, 3);
+        let ep0 = ds.load_episode(0).unwrap();
+        assert_eq!(ep0.frames.len(), 45);
+        assert_eq!(ep0.frames[0].state.len(), 25);
+        let png = std::fs::read(
+            ds_rec
+                .path
+                .join("images/observation.images.head_rgb/episode_000000/frame_000000.png"),
+        )
+        .unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Gate C validation for AssemblyLlmConfig.
+        let mut llm = store.assembly_projects["g1-wholebody-warehouse-octos@1"].llm.clone();
+        assert!(llm.validate_gate_c().is_ok()); // loopback http://127.0.0.1:11434/v1 + None
+        llm.base_url = "https://api.example.com/v1".into();
+        llm.api_key_env = Some("DOROBOT_VLM_API_KEY".into());
+        assert!(llm.validate_gate_c().is_ok());
+        llm.base_url = "http://192.168.1.50:11434/v1".into();
+        assert!(llm.validate_gate_c().is_err());
+        llm.base_url = "https://api.example.com/v1".into();
+        llm.api_key_env = Some("AWS_SECRET_ACCESS_KEY".into());
+        assert!(llm.validate_gate_c().is_err());
+    }
+
+    #[test]
+    fn g15_delete_task_blocks_when_referenced_and_deletes_unreferenced_cleanly() {
+        let mut state = RoboticsSnapshot {
+            resources: store(),
+            ..Default::default()
+        };
+        let t = task();
+        let tref = t.meta.reference.clone();
+        save_resource(&mut state.resources, RoboticsIntent::SaveTask(t)).unwrap();
+        assert!(state.resources.skill_definitions.contains_key("task.pick@1"));
+
+        // Referenced by dataset -> blocked with actionable message
+        state.resources.datasets.insert(
+            "ds@1".into(),
+            DatasetRecord {
+                meta: meta("ds"),
+                task: tref.clone(),
+                contract: contract(),
+                path: PathBuf::from("ds"),
+                episodes: 1,
+                validation: "ok".into(),
+            },
+        );
+        let err = delete_task(&mut state, &tref).unwrap_err();
+        assert!(err.contains("dataset ds@1"), "got: {err}");
+        assert!(err.contains("归档"));
+
+        // Remove dataset -> delete succeeds and removes orphaned auto skill_definition
+        state.resources.datasets.clear();
+        delete_task(&mut state, &tref).unwrap();
+        assert!(!state.resources.tasks.contains_key(&tref.key()));
+        assert!(!state.resources.skill_definitions.contains_key("task.pick@1"));
+    }
+
+    #[test]
+    fn g04_g09_robot_and_scene_safe_delete_and_meta_update() {
+        let mut state = RoboticsSnapshot {
+            resources: store(),
+            ..Default::default()
+        };
+        let scene_ref = meta("table").reference;
+        let t = task();
+        save_resource(&mut state.resources, RoboticsIntent::SaveTask(t)).unwrap();
+        // Scene referenced by task -> blocked
+        let err = delete_scene(&mut state, &scene_ref).unwrap_err();
+        assert!(err.contains("task pick@1"), "got: {err}");
+        // Removing task allows scene delete
+        delete_task(&mut state, &meta("pick").reference).unwrap();
+        delete_scene(&mut state, &scene_ref).unwrap();
+        assert!(!state.resources.scenes.contains_key(&scene_ref.key()));
+
+        // Robot asset metadata edit & referenced delete block
+        let rref = ResourceRef { id: "custom-arm".into(), version: 1 };
+        let r_asset = RobotAsset {
+            schema: "dorobot.robot-asset.v1".into(),
+            format: mjcf_loader::RobotModelFormat::Urdf,
+            meta: ResourceMeta { reference: rref.clone(), name: "Arm v1".into(), description: String::new() },
+            content_sha256: "abc".into(),
+            archive: PathBuf::new(),
+            urdf: "arm.urdf".into(),
+            srdf: None,
+            category: "fixed_arm".into(),
+            source: "local".into(),
+            license: "MIT".into(),
+            mapped_profile_id: None,
+            files: vec![],
+            robot_name: "arm".into(),
+            root_link: "base".into(),
+            links: vec![],
+            joints: vec![],
+            sensors: vec![],
+            control_interfaces: vec![],
+            semantic_groups: vec![],
+            import: robot_assets::Compatibility::default(),
+            preview: robot_assets::Compatibility::default(),
+            simulation: robot_assets::Compatibility::default(),
+            training: robot_assets::Compatibility::default(),
+        };
+        state.resources.robot_assets.insert(rref.key(), std::sync::Arc::new(r_asset));
+        update_robot_asset_meta(&mut state, &rref, "Arm Renamed".into(), Some("rebot_b601_rs".into())).unwrap();
+        let updated = state.resources.robot_assets.get(&rref.key()).unwrap();
+        assert_eq!(updated.meta.name, "Arm Renamed");
+        assert_eq!(updated.mapped_profile_id.as_deref(), Some("rebot_b601_rs"));
+        assert!(update_robot_asset_meta(&mut state, &rref, "  ".into(), None).is_err());
+
+        // Add referencing device -> delete blocked
+        state.resources.devices.insert(
+            "dev-arm@1".into(),
+            DeviceDefinition {
+                meta: meta("dev-arm"),
+                contract: contract(),
+                configuration: serde_json::json!({"robot_asset": rref}),
+                readiness: "unloaded".into(),
+            },
+        );
+        let rerr = delete_robot_asset(&mut state, &rref).unwrap_err();
+        assert!(rerr.contains("device dev-arm@1"), "got: {rerr}");
+        state.resources.devices.remove("dev-arm@1");
+        delete_robot_asset(&mut state, &rref).unwrap();
+        assert!(!state.resources.robot_assets.contains_key(&rref.key()));
+    }
+
+    #[test]
+    fn g22_require_compatible_allows_g1_whole_body_and_blocks_cross_family() {
+        let walk = RobotContract {
+            robot_profile: "zealot-g1-walk23".into(),
+            base_mode: BaseMode::Floating,
+            action_schema: "v1".into(),
+            observation_schema: "v1".into(),
+            physics_profile: "default".into(),
+            sensor_profile: "default".into(),
+        };
+        let nav = RobotContract {
+            robot_profile: "g1_nav_v2".into(),
+            base_mode: BaseMode::Floating,
+            ..walk.clone()
+        };
+        let grasp = RobotContract {
+            robot_profile: "unitree_g1_23dof_dex1".into(),
+            base_mode: BaseMode::Fixed,
+            ..walk.clone()
+        };
+        let ur3 = RobotContract {
+            robot_profile: "ur3_hand_e".into(),
+            base_mode: BaseMode::Fixed,
+            ..walk.clone()
+        };
+        let g1_action_v2 = RobotContract {
+            action_schema: "v2".into(),
+            ..grasp.clone()
+        };
+        assert!(require_compatible(&grasp, &g1_action_v2)
+            .unwrap_err()
+            .contains("action_schema"));
+        assert!(require_compatible(&walk, &grasp).is_err());
+        assert!(require_compatible_for_whole_body(&walk, &grasp).is_ok());
+        assert!(require_compatible_for_whole_body(&nav, &grasp).is_ok());
+        assert!(require_compatible_for_whole_body(&grasp, &g1_action_v2)
+            .unwrap_err()
+            .contains("action_schema"));
+        assert!(require_compatible_for_whole_body(&walk, &ur3).is_err());
+    }
+
+    #[test]
+    fn red_green_pr140_strict_skill_model_and_dataset_import_reject_schema_mismatch() {
+        let mut store = ResourceStore::default();
+        let g1_v1 = RobotContract {
+            robot_profile: "unitree_g1_23dof_dex1".into(),
+            base_mode: BaseMode::Fixed,
+            action_schema: "v1".into(),
+            observation_schema: "v1".into(),
+            physics_profile: "default".into(),
+            sensor_profile: "default".into(),
+        };
+        let g1_action_v2 = RobotContract {
+            action_schema: "v2".into(),
+            ..g1_v1.clone()
+        };
+        let g1_obs_v2 = RobotContract {
+            observation_schema: "v2".into(),
+            ..g1_v1.clone()
+        };
+        let walk = RobotContract {
+            robot_profile: "zealot-g1-walk23".into(),
+            base_mode: BaseMode::Floating,
+            ..g1_v1.clone()
+        };
+
+        let dev_ref = meta("dev-g1").reference;
+        let scene_ref = meta("scene-g1").reference;
+        let task_ref = meta("task-grasp").reference;
+        let task_walk_ref = meta("task-walk").reference;
+        let model_v2_ref = meta("model-v2").reference;
+        let model_grasp_ref = meta("model-grasp").reference;
+
+        store.devices.insert(
+            dev_ref.key(),
+            DeviceDefinition {
+                meta: meta("dev-g1"),
+                contract: g1_v1.clone(),
+                configuration: serde_json::json!({}),
+                readiness: "ready".into(),
+            },
+        );
+        save_resource(
+            &mut store,
+            RoboticsIntent::SaveScene(SceneDefinition {
+                meta: meta("scene-g1"),
+                principal_device: dev_ref.clone(),
+                contract: g1_v1.clone(),
+                simulator: SimulatorBackend::Mujoco,
+                layout: serde_json::json!({}),
+                props: serde_json::json!({}),
+                robot_initial_pose: RobotInitialPose::default(),
+                builtin_sample: false,
+            }),
+        )
+        .unwrap();
+        save_resource(
+            &mut store,
+            RoboticsIntent::SaveTask(TaskDefinition {
+                meta: meta("task-grasp"),
+                scene: scene_ref.clone(),
+                contract: g1_v1.clone(),
+                call_schema: serde_json::json!({"type": "object"}),
+                conditions: SuccessConditions::default(),
+                configuration: serde_json::json!({}),
+            }),
+        )
+        .unwrap();
+        save_resource(
+            &mut store,
+            RoboticsIntent::SaveTask(TaskDefinition {
+                meta: meta("task-walk"),
+                scene: scene_ref,
+                contract: walk.clone(),
+                call_schema: serde_json::json!({"type": "object"}),
+                conditions: SuccessConditions::default(),
+                configuration: serde_json::json!({}),
+            }),
+        )
+        .unwrap();
+        store.models.insert(
+            model_v2_ref.key(),
+            ModelRecord {
+                meta: meta("model-v2"),
+                contract: g1_action_v2,
+                path: PathBuf::from("/tmp/model-v2"),
+                source_job: None,
+                training_step: None,
+                provenance: serde_json::json!({}),
+            },
+        );
+        store.models.insert(
+            model_grasp_ref.key(),
+            ModelRecord {
+                meta: meta("model-grasp"),
+                contract: g1_v1,
+                path: PathBuf::from("/tmp/model-grasp"),
+                source_job: None,
+                training_step: None,
+                provenance: serde_json::json!({}),
+            },
+        );
+
+        let err_schema = save_resource(
+            &mut store,
+            RoboticsIntent::SaveSkill(SkillInstance {
+                meta: meta("skill-bad-schema"),
+                definition: ResourceRef {
+                    id: "task.task-grasp".into(),
+                    version: 1,
+                },
+                device: dev_ref.clone(),
+                model: Some(model_v2_ref),
+                enabled: true,
+                arguments: serde_json::json!({}),
+            }),
+        )
+        .unwrap_err();
+        assert!(err_schema.contains("action_schema"), "got: {err_schema}");
+
+        let err_cross_slot = save_resource(
+            &mut store,
+            RoboticsIntent::SaveSkill(SkillInstance {
+                meta: meta("skill-bad-slot"),
+                definition: ResourceRef {
+                    id: "task.task-walk".into(),
+                    version: 1,
+                },
+                device: dev_ref,
+                model: Some(model_grasp_ref),
+                enabled: true,
+                arguments: serde_json::json!({}),
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            err_cross_slot.contains("Incompatible contracts"),
+            "got: {err_cross_slot}"
+        );
+
+        let _ = task_walk_ref;
+        let err_ds = save_resource(
+            &mut store,
+            RoboticsIntent::ImportDataset(DatasetRecord {
+                meta: meta("ds-bad-obs"),
+                task: task_ref,
+                contract: g1_obs_v2,
+                path: if cfg!(windows) {
+                    PathBuf::from("C:\\tmp\\ds-bad-obs")
+                } else {
+                    PathBuf::from("/tmp/ds-bad-obs")
+                },
+                episodes: 1,
+                validation: "ok".into(),
+            }),
+        )
+        .unwrap_err();
+        assert!(err_ds.contains("observation_schema"), "got: {err_ds}");
+    }
+
+    #[test]
+    fn red_green_pr140_handoff_rejects_empty_joint_vectors_and_wrong_dimension() {
+        let mut store = ResourceStore::default();
+        let walk_def_ref = ResourceRef { id: "walk-def".into(), version: 1 };
+        let grasp_def_ref = ResourceRef { id: "grasp-def".into(), version: 1 };
+        let walk_ref = ResourceRef { id: "walk-skill".into(), version: 1 };
+        let grasp_ref = ResourceRef { id: "grasp-skill".into(), version: 1 };
+        let walk_contract = RobotContract {
+            robot_profile: "zealot-g1-walk23".into(),
+            base_mode: BaseMode::Floating,
+            action_schema: "v1".into(),
+            observation_schema: "v1".into(),
+            physics_profile: "default".into(),
+            sensor_profile: "default".into(),
+        };
+        let grasp_contract = RobotContract {
+            robot_profile: "unitree_g1_23dof_dex1".into(),
+            base_mode: BaseMode::Fixed,
+            ..walk_contract.clone()
+        };
+        store.skill_definitions.insert(
+            walk_def_ref.key(),
+            SkillDefinition {
+                meta: ResourceMeta { reference: walk_def_ref.clone(), name: "Walk".into(), description: String::new() },
+                task: meta("t-walk").reference,
+                contract: walk_contract,
+                call_schema: serde_json::json!({"type":"object"}),
+            },
+        );
+        store.skill_definitions.insert(
+            grasp_def_ref.key(),
+            SkillDefinition {
+                meta: ResourceMeta { reference: grasp_def_ref.clone(), name: "Grasp".into(), description: String::new() },
+                task: meta("t-grasp").reference,
+                contract: grasp_contract,
+                call_schema: serde_json::json!({"type":"object"}),
+            },
+        );
+        store.skill_instances.insert(
+            walk_ref.key(),
+            SkillInstance {
+                meta: ResourceMeta { reference: walk_ref.clone(), name: "walk_locomotion".into(), description: String::new() },
+                definition: walk_def_ref,
+                model: Some(meta("m-walk").reference),
+                device: meta("g1").reference,
+                enabled: true,
+                arguments: serde_json::json!({}),
+            },
+        );
+        store.skill_instances.insert(
+            grasp_ref.key(),
+            SkillInstance {
+                meta: ResourceMeta { reference: grasp_ref.clone(), name: "dex1_grasp".into(), description: String::new() },
+                definition: grasp_def_ref,
+                model: Some(meta("m-grasp").reference),
+                device: meta("g1").reference,
+                enabled: true,
+                arguments: serde_json::json!({}),
+            },
+        );
+
+        let t0 = 1_000_000_000u64;
+        let req_walk = JobRequest {
+            operation: JobOperation::InvokeSkill,
+            task: None,
+            scene: None,
+            model: None,
+            dataset: None,
+            skill: Some(walk_ref),
+            orchestration: None,
+            robot_id: None,
+            parameters: serde_json::json!({}),
+            agent: None,
+        };
+        let mut req_grasp = JobRequest {
+            operation: JobOperation::InvokeSkill,
+            task: None,
+            scene: None,
+            model: None,
+            dataset: None,
+            skill: Some(grasp_ref),
+            orchestration: None,
+            robot_id: None,
+            parameters: serde_json::json!({}),
+            agent: None,
+        };
+
+        let mut guard = crate::whole_body::CapabilityHandoffGuard::default();
+        enforce_whole_body_handoff(&store, &req_walk, &mut guard, t0).unwrap();
+        guard.release_slot(t0 + 10_000_000);
+
+        let empty_samples: Vec<_> = (0..12)
+            .map(|i| crate::whole_body::StillnessSample {
+                timestamp_ns: t0 + 30_000_000 + i * 20_000_000,
+                joint_positions: vec![],
+            })
+            .collect();
+        req_grasp.parameters = serde_json::json!({ "stillness_samples": empty_samples });
+        let err_empty = enforce_whole_body_handoff(&store, &req_grasp, &mut guard, t0 + 250_000_000).unwrap_err();
+        assert!(err_empty.contains("STOP_UNVERIFIED"), "got: {err_empty}");
+
+        let two_samples: Vec<_> = (0..12)
+            .map(|i| crate::whole_body::StillnessSample {
+                timestamp_ns: t0 + 30_000_000 + i * 20_000_000,
+                joint_positions: vec![0.0, 0.1],
+            })
+            .collect();
+        req_grasp.parameters = serde_json::json!({
+            "expected_joint_count": 23,
+            "stillness_samples": two_samples,
+        });
+        let err_dim = enforce_whole_body_handoff(&store, &req_grasp, &mut guard, t0 + 250_000_000).unwrap_err();
+        assert!(err_dim.contains("STOP_UNVERIFIED"), "got: {err_dim}");
+
+        let valid_23: Vec<_> = (0..12)
+            .map(|i| crate::whole_body::StillnessSample {
+                timestamp_ns: t0 + 30_000_000 + i * 20_000_000,
+                joint_positions: vec![0.0; 23],
+            })
+            .collect();
+        req_grasp.parameters = serde_json::json!({
+            "expected_joint_count": 23,
+            "stillness_samples": valid_23,
+        });
+        enforce_whole_body_handoff(&store, &req_grasp, &mut guard, t0 + 250_000_000).unwrap();
+    }
+
+    #[test]
+    fn g22_handoff_guard_blocks_cross_domain_without_stillness() {
+        let mut store = ResourceStore::default();
+        let walk_def_ref = ResourceRef { id: "walk-def".into(), version: 1 };
+        let grasp_def_ref = ResourceRef { id: "grasp-def".into(), version: 1 };
+        let walk_ref = ResourceRef { id: "walk-skill".into(), version: 1 };
+        let grasp_ref = ResourceRef { id: "grasp-skill".into(), version: 1 };
+        let walk_contract = RobotContract {
+            robot_profile: "zealot-g1-walk23".into(),
+            base_mode: BaseMode::Floating,
+            action_schema: "v1".into(),
+            observation_schema: "v1".into(),
+            physics_profile: "default".into(),
+            sensor_profile: "default".into(),
+        };
+        let grasp_contract = RobotContract {
+            robot_profile: "unitree_g1_23dof_dex1".into(),
+            base_mode: BaseMode::Fixed,
+            ..walk_contract.clone()
+        };
+        store.skill_definitions.insert(
+            walk_def_ref.key(),
+            SkillDefinition {
+                meta: ResourceMeta { reference: walk_def_ref.clone(), name: "Walk".into(), description: String::new() },
+                task: meta("t-walk").reference,
+                contract: walk_contract,
+                call_schema: serde_json::json!({"type":"object"}),
+            },
+        );
+        store.skill_definitions.insert(
+            grasp_def_ref.key(),
+            SkillDefinition {
+                meta: ResourceMeta { reference: grasp_def_ref.clone(), name: "Grasp".into(), description: String::new() },
+                task: meta("t-grasp").reference,
+                contract: grasp_contract,
+                call_schema: serde_json::json!({"type":"object"}),
+            },
+        );
+        store.skill_instances.insert(
+            walk_ref.key(),
+            SkillInstance {
+                meta: ResourceMeta { reference: walk_ref.clone(), name: "walk_locomotion".into(), description: String::new() },
+                definition: walk_def_ref,
+                model: Some(meta("m-walk").reference),
+                device: meta("g1").reference,
+                enabled: true,
+                arguments: serde_json::json!({}),
+            },
+        );
+        store.skill_instances.insert(
+            grasp_ref.key(),
+            SkillInstance {
+                meta: ResourceMeta { reference: grasp_ref.clone(), name: "dex1_grasp".into(), description: String::new() },
+                definition: grasp_def_ref,
+                model: Some(meta("m-grasp").reference),
+                device: meta("g1").reference,
+                enabled: true,
+                arguments: serde_json::json!({}),
+            },
+        );
+
+        let mut guard = crate::whole_body::CapabilityHandoffGuard::default();
+        let req_walk = JobRequest {
+            operation: JobOperation::InvokeSkill,
+            task: None,
+            scene: None,
+            model: None,
+            dataset: None,
+            skill: Some(walk_ref),
+            orchestration: None,
+            robot_id: None,
+            parameters: serde_json::json!({}),
+            agent: None,
+        };
+        let mut req_grasp = JobRequest {
+            operation: JobOperation::InvokeSkill,
+            task: None,
+            scene: None,
+            model: None,
+            dataset: None,
+            skill: Some(grasp_ref),
+            orchestration: None,
+            robot_id: None,
+            parameters: serde_json::json!({}),
+            agent: None,
+        };
+
+        let t0 = 1_000_000_000u64;
+        enforce_whole_body_handoff(&store, &req_walk, &mut guard, t0).unwrap();
+        // Hot-swap forbidden while walk holds lease.
+        let hot = enforce_whole_body_handoff(&store, &req_grasp, &mut guard, t0 + 1_000).unwrap_err();
+        assert!(hot.contains("Hot-swap forbidden"), "got: {hot}");
+
+        // Release lease without post-stop stillness samples -> STOP_UNVERIFIED.
+        guard.release_slot(t0 + 10_000_000);
+        let unverified = enforce_whole_body_handoff(&store, &req_grasp, &mut guard, t0 + 250_000_000).unwrap_err();
+        assert!(unverified.contains("STOP_UNVERIFIED"), "got: {unverified}");
+
+        // Valid 220ms stationary window allows handoff to manipulation.
+        let samples: Vec<_> = (0..12)
+            .map(|i| crate::whole_body::StillnessSample {
+                timestamp_ns: t0 + 30_000_000 + i * 20_000_000,
+                joint_positions: vec![0.0, 0.1],
+            })
+            .collect();
+        req_grasp.parameters = serde_json::json!({ "stillness_samples": samples });
+        enforce_whole_body_handoff(&store, &req_grasp, &mut guard, t0 + 260_000_000).unwrap();
+    }
+
+    #[test]
+    fn red_green_g59_seeded_warehouse_project_all_skills_share_scene_and_pass_preflight_and_load_skill() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = RoboticsSnapshot::default();
+        assert!(migrate_and_seed_v2(&mut state.resources, dir.path()));
+        let proj = state
+            .resources
+            .assembly_projects
+            .get("g1-wholebody-warehouse-octos@1")
+            .expect("warehouse project")
+            .clone();
+        let agent_ref = proj.backing_agent.clone().expect("backing agent");
+        let agent = state
+            .resources
+            .agents
+            .get(&agent_ref.key())
+            .expect("backing agent def")
+            .clone();
+        assert_eq!(agent.skills.len(), 3);
+        let scene = state
+            .resources
+            .scenes
+            .get(&proj.scene.key())
+            .expect("warehouse scene");
+        assert!(scene.props["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| !o["id"].as_str().unwrap().contains('_')));
+
+        // Every bound skill shares warehouse scene and has non-null observables.
+        for sk_ref in &agent.skills {
+            let sk = &state.resources.skill_instances[&sk_ref.key()];
+            let def = &state.resources.skill_definitions[&sk.definition.key()];
+            let task = &state.resources.tasks[&def.task.key()];
+            assert_eq!(task.scene, proj.scene, "skill {} scene mismatch", sk_ref.key());
+            assert!(
+                !task.conditions.observables.is_null(),
+                "task {} missing observables",
+                task.meta.reference.key()
+            );
+        }
+
+        // Preflight & execution_ready pass sequentially: LoadScene -> 3x LoadSkill -> ValidateAgent.
+        let load_scene = JobRequest {
+            operation: JobOperation::LoadScene,
+            task: None,
+            scene: Some(proj.scene.clone()),
+            model: None,
+            dataset: None,
+            skill: None,
+            orchestration: None,
+            robot_id: Some("g1-dex1-sim-device".into()),
+            parameters: serde_json::json!({}),
+            agent: None,
+        };
+        preflight(&state.resources, &load_scene).unwrap();
+        execution_ready(&state, &load_scene).unwrap();
+        state.loaded_scene = Some(proj.scene.clone());
+
+        for bind in &proj.skill_slots {
+            let req = JobRequest {
+                operation: JobOperation::LoadSkill,
+                task: bind.task.clone(),
+                scene: Some(proj.scene.clone()),
+                model: bind.model.clone(),
+                dataset: None,
+                skill: Some(bind.skill.clone()),
+                orchestration: None,
+                robot_id: Some("g1-dex1-sim-device".into()),
+                parameters: serde_json::json!({"capability_slot": bind.slot.as_source_kind()}),
+                agent: None,
+            };
+            preflight(&state.resources, &req).unwrap();
+            execution_ready(&state, &req).unwrap();
+        }
+        let val_req = JobRequest {
+            operation: JobOperation::ValidateAgent,
+            task: proj.skill_slots[0].task.clone(),
+            scene: Some(proj.scene.clone()),
+            model: None,
+            dataset: None,
+            skill: None,
+            orchestration: None,
+            robot_id: Some("g1-dex1-sim-device".into()),
+            parameters: serde_json::json!({}),
+            agent: Some(agent_ref),
+        };
+        preflight(&state.resources, &val_req).unwrap();
+        execution_ready(&state, &val_req).unwrap();
+
+        // Repair path upgrades legacy v2 seeded records idempotently.
+        state.resources.tasks.get_mut("g1-walk-and-place-box@1").unwrap().conditions.observables = Value::Null;
+        state.resources.scenes.get_mut("g1-warehouse-nav-pick@1").unwrap().props["objects"][0]["id"] =
+            Value::String("table_pick".into());
+        assert!(migrate_and_seed_v2(&mut state.resources, dir.path()));
+        assert!(!migrate_and_seed_v2(&mut state.resources, dir.path()));
+        assert!(!state.resources.tasks["g1-walk-and-place-box@1"].conditions.observables.is_null());
+        assert_eq!(
+            state.resources.scenes["g1-warehouse-nav-pick@1"].props["objects"][0]["id"],
+            "table-pick"
+        );
     }
 }

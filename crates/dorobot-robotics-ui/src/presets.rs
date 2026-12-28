@@ -152,6 +152,9 @@ pub(crate) fn example(
         contract: contract.clone(),
         layout: json!({"environment_id":if fixed{"g1-nearbench-blocks"}else{"flat"},"observation_profile_id":if fixed{"nexus-balanced-rgbd-v3"}else{"zealot.head-rgb.v1"},"instances":[]}),
         props: json!({"source":"environment_catalog"}),
+        simulator: Default::default(),
+        robot_initial_pose: Default::default(),
+        builtin_sample: false,
     };
     let conditions = SuccessConditions {
         observables: measured_completion_rules(),

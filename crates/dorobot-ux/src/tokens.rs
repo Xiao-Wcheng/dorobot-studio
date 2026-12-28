@@ -412,11 +412,16 @@ script_mod! {
         draw_bg +: {
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                let fill = mix(mod.widgets.nx.ESTOP_BG_D, mod.widgets.nx.ESTOP_BG_L, self.light)
+                let base_fill = mix(mod.widgets.nx.ESTOP_BG_D, mod.widgets.nx.ESTOP_BG_L, self.light)
+                let latch_fill = mix(#xC81E1E, #xB42318, self.light)
+                let fill = mix(base_fill, latch_fill, step(0.5, self.on))
                 let hot = mix(#xFF453A, #xD70015, self.light)
+                let latch_edge = mix(#xFFB020, #xD97706, self.light)
+                let edge = mix(hot, latch_edge, step(0.5, self.on))
+                let bw = mix(1.0, 2.0, step(0.5, self.on))
                 sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, mod.widgets.nx.BUTTON_RADIUS)
                 sdf.fill_keep(mix(fill, #xA51D2A, self.down * 0.6))
-                sdf.stroke(hot, 1.0)
+                sdf.stroke(edge, bw)
                 return sdf.result
             }
         }
@@ -935,6 +940,15 @@ mod tests {
         assert!(hot_block.contains("mod.widgets.nx.ESTOP_BG_D"));
         assert!(hot_block.contains("mod.widgets.nx.ESTOP_BG_L"));
         assert!(hot_block.contains("mod.widgets.nx.ESTOP_FG"));
+        // G34: latched state (`self.on > 0.5`) uses high-contrast red fill + amber border.
+        assert!(hot_block.contains("step(0.5, self.on)"));
+        for (tag, latch_bg) in [
+            ("dark_latched", rgb(0xC8, 0x1E, 0x1E)),
+            ("light_latched", rgb(0xB4, 0x23, 0x18)),
+        ] {
+            let c = wcag_contrast(estop_fg, latch_bg);
+            assert!(c >= 4.5, "E-STOP {tag} contrast {c:.2}:1 < 4.5:1");
+        }
     }
 
     #[test]

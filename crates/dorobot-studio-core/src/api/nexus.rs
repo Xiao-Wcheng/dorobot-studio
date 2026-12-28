@@ -34,6 +34,9 @@ pub struct NexusSettings {
     /// or `dora-isaac-sim-ucx`). When `None` or empty, falls back to local file-IPC `worker.py`.
     #[serde(default)]
     pub remote_endpoint: Option<String>,
+    /// Use built-in synthetic trajectory leader instead of physical SO-101 USB serial leader.
+    #[serde(default)]
+    pub synthetic: bool,
 }
 
 impl Default for NexusSettings {
@@ -62,6 +65,7 @@ impl Default for NexusSettings {
             train_steps: "1000".into(),
             rollout_steps: "200".into(),
             remote_endpoint,
+            synthetic: std::env::var("DOROBOT_NEXUS_SYNTHETIC").as_deref() == Ok("1"),
         }
     }
 }
@@ -427,7 +431,8 @@ fn launch(settings: &NexusSettings, kind: NexusKind, folder: &Path) -> io::Resul
                 .map(|p| p.join("runtime/bin/dorobot-so101-session"))
                 .unwrap_or_else(|| root.join("runtime/target/release/dorobot-so101-session"))
         });
-    let synthetic = std::env::var("DOROBOT_NEXUS_SYNTHETIC").as_deref() == Ok("1");
+    let synthetic = settings.synthetic
+        || std::env::var("DOROBOT_NEXUS_SYNTHETIC").as_deref() == Ok("1");
     let (name, steps) = match kind {
         NexusKind::Capture => ("capture", 1),
         NexusKind::Train => ("train", parse_steps(&settings.train_steps)?),
@@ -1154,5 +1159,23 @@ mod tests {
             map_remote_action("rearm"),
             Some(dorobot_sim_protocol::ControlAction::Rearm)
         );
+    }
+}
+
+#[cfg(test)]
+mod cross_platform_tests {
+    use super::*;
+
+    #[test]
+    fn nexus_settings_synthetic_serde_backward_compat() {
+        let legacy = r#"{"python":"python3","leader_port":"","calibration_dir":"","dataset":"","checkpoint":"","output_root":"/tmp/n","train_steps":"1000","rollout_steps":"200"}"#;
+        let parsed: NexusSettings = serde_json::from_str(legacy).unwrap();
+        assert!(!parsed.synthetic);
+        let mut enabled = parsed;
+        enabled.synthetic = true;
+        let encoded = serde_json::to_string(&enabled).unwrap();
+        assert!(encoded.contains("\"synthetic\":true"));
+        let roundtrip: NexusSettings = serde_json::from_str(&encoded).unwrap();
+        assert!(roundtrip.synthetic);
     }
 }

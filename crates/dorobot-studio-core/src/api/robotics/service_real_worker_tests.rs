@@ -220,8 +220,8 @@ fn real_service_canonical_worker_home_sequence() {
             configuration: serde_json::json!({}),
             readiness: "simulation".into(),
         }));
-        service.dispatch(RoboticsIntent::SaveScene(SceneDefinition{meta:scene.clone(),principal_device:device.reference.clone(),contract:contract.clone(),
-            layout:serde_json::json!({"environment_id":"g1-nearbench-blocks","observation_profile_id":"nexus-balanced-rgbd-v3"}),props:serde_json::json!([])}));
+        service.dispatch(RoboticsIntent::SaveScene(SceneDefinition{meta:scene.clone(),principal_device:device.reference.clone(),contract:contract.clone(),simulator:SimulatorBackend::Mujoco,
+            layout:serde_json::json!({"environment_id":"g1-nearbench-blocks","observation_profile_id":"nexus-balanced-rgbd-v3"}),props:serde_json::json!([]),robot_initial_pose:RobotInitialPose::default(),builtin_sample:false}));
         service.dispatch(RoboticsIntent::SaveTask(TaskDefinition{meta:task.clone(),scene:scene.reference.clone(),contract:contract.clone(),
             call_schema:serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),conditions:SuccessConditions::default(),
             configuration:serde_json::json!({"instruction":"Return the simulated robot joints to their configured Home positions.","native_operation":"home"})}));

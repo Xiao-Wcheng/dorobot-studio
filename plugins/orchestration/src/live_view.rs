@@ -6,16 +6,19 @@
 // Without Rerun only the status reaches the page; the helpers feed the logger.
 #![cfg_attr(not(feature = "rerun"), allow(dead_code))]
 
+#[cfg(any(test, feature = "rerun"))]
 use dorobot_studio_core::arp_backend::JointGroup;
-use std::{
-    collections::VecDeque,
-    fmt,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, PoisonError,
-    },
-    time::{Duration, Instant},
+#[allow(unused_imports)]
+pub use dorobot_studio_core::real_teleop::live_view::{
+    joint_entity, joint_group_of, JointKind, LatencyWindow, LiveViewConfig, LiveViewHandle,
+    LiveViewStatus, LATENCY_WINDOW,
 };
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, PoisonError,
+};
+#[cfg(any(test, feature = "rerun"))]
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "rerun")]
 use crate::connection::valid_key_id;
@@ -39,140 +42,8 @@ use std::{
 #[cfg(feature = "rerun")]
 use zenoh::{pubsub::Subscriber, sample::Sample, Wait};
 
-/// How long a latency sample counts towards the p95.
-pub const LATENCY_WINDOW: Duration = Duration::from_secs(10);
-/// The Rerun timeline every entity is logged on.
-#[cfg(feature = "rerun")]
-const TIMELINE: &str = "capture_utc";
 #[cfg(not(feature = "rerun"))]
 const NO_RERUN: &str = "This build does not include Rerun";
-
-/// What the live view shows and where it reads it from.
-#[derive(Clone, Debug)]
-pub struct LiveViewConfig {
-    pub device_id: String,
-    /// The gate's robot ID, for `gate/phase`; empty when there is no gate.
-    pub robot_id: String,
-    /// The robot's joints, for samples that do not name theirs.
-    pub joint_names: Vec<String>,
-    pub control_groups: Vec<JointGroup>,
-    /// The cameras shown; previews from other cameras are left out.
-    pub cameras: Vec<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JointKind {
-    /// `telemetry/joint_state`: where the joint is.
-    State,
-    /// `telemetry/action_joint`: where it was told to go.
-    Action,
-}
-
-/// The joint's declared control group; otherwise its name up to the first
-/// `_`, or `all` when there is none.
-pub fn joint_group_of(joint: &str, groups: &[JointGroup]) -> String {
-    if let Some(group) = groups
-        .iter()
-        .find(|group| group.joints.iter().any(|name| name == joint))
-    {
-        return group.name.clone();
-    }
-    match joint.split_once('_') {
-        Some((prefix, _)) if !prefix.is_empty() => prefix.to_string(),
-        _ => "all".to_string(),
-    }
-}
-
-pub fn joint_entity(group: &str, joint: &str, kind: JointKind) -> String {
-    let kind = match kind {
-        JointKind::State => "state",
-        JointKind::Action => "action",
-    };
-    format!("joints/{group}/{joint}/{kind}")
-}
-
-/// Capture-to-Rerun latency samples (ms) of the last `LATENCY_WINDOW`.
-#[derive(Debug, Default)]
-pub struct LatencyWindow {
-    samples: VecDeque<(Instant, f64)>,
-}
-
-impl LatencyWindow {
-    /// Adds a sample and drops those pushed `LATENCY_WINDOW` or more before `now`.
-    pub fn push(&mut self, ms: f64, now: Instant) {
-        self.expire(now);
-        self.samples.push_back((now, ms));
-    }
-
-    /// Drops the samples pushed `LATENCY_WINDOW` or more before `now`, so a
-    /// stall empties the window instead of freezing its p95.
-    pub fn expire(&mut self, now: Instant) {
-        // An early `now` has nothing old enough to drop.
-        let Some(cutoff) = now.checked_sub(LATENCY_WINDOW) else {
-            return;
-        };
-        while self.samples.front().is_some_and(|(at, _)| *at <= cutoff) {
-            self.samples.pop_front();
-        }
-    }
-
-    /// The nearest-rank 95th percentile; `None` without samples.
-    pub fn p95(&self) -> Option<f64> {
-        let mut values: Vec<f64> = self.samples.iter().map(|(_, ms)| *ms).collect();
-        values.sort_by(f64::total_cmp);
-        let rank = (values.len() * 95).div_ceil(100);
-        values.get(rank.checked_sub(1)?).copied()
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum LiveViewStatus {
-    Starting,
-    Running {
-        viewer: String,
-        latency_p95_ms: Option<f64>,
-    },
-    Failed(String),
-}
-
-/// The capture page's status line, worded as Dviz's 3D window line.
-impl LiveViewStatus {
-    pub fn localized(&self, language: dorobot_studio_core::i18n::Language) -> String {
-        use dorobot_studio_core::i18n::Language;
-        if language == Language::English {
-            return self.to_string();
-        }
-        match self {
-            LiveViewStatus::Starting => "实时视图 · 正在启动 Rerun…".into(),
-            LiveViewStatus::Running {
-                viewer,
-                latency_p95_ms: Some(ms),
-            } => format!("实时视图 · {viewer} · P95 延迟 {ms:.0} ms"),
-            LiveViewStatus::Running {
-                viewer,
-                latency_p95_ms: None,
-            } => format!("实时视图 · {viewer} · 等待遥测数据"),
-            LiveViewStatus::Failed(error) => format!("实时视图：{error}"),
-        }
-    }
-}
-
-impl fmt::Display for LiveViewStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            LiveViewStatus::Starting => write!(f, "Live view · starting Rerun…"),
-            LiveViewStatus::Running {
-                viewer,
-                latency_p95_ms: Some(ms),
-            } => write!(f, "Live view · {viewer} · latency p95 {ms:.0} ms"),
-            LiveViewStatus::Running {
-                viewer,
-                latency_p95_ms: None,
-            } => write!(f, "Live view · {viewer} · waiting for telemetry"),
-            LiveViewStatus::Failed(error) => write!(f, "Live view: {error}"),
-        }
-    }
-}
 
 /// Writes the capture telemetry into a Rerun recording (spec 7.6's entity
 /// table). Every entity is on the `capture_utc` timeline: at the message's
@@ -439,10 +310,22 @@ impl Drop for LiveView {
     }
 }
 
+impl LiveViewHandle for LiveView {
+    fn status(&self) -> LiveViewStatus {
+        LiveView::status(self)
+    }
+
+    fn shutdown(self: Box<Self>) {
+        self.stop();
+    }
+}
+
 fn set_status(status: &Mutex<LiveViewStatus>, value: LiveViewStatus) {
     *status.lock().unwrap_or_else(PoisonError::into_inner) = value;
 }
 
+#[cfg(feature = "rerun")]
+const TIMELINE: &str = "capture_utc";
 #[cfg(feature = "rerun")]
 const APP_ID: &str = "dorobot-live-view";
 /// How often the thread checks for `stop` while no telemetry arrives.

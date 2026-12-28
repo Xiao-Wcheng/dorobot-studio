@@ -3551,6 +3551,9 @@ impl RoboticsPanel {
                     contract: definition.contract.clone(),
                     layout: self.json("layout")?,
                     props: self.json("props")?,
+                    simulator: Default::default(),
+                    robot_initial_pose: Default::default(),
+                    builtin_sample: false,
                 }))
             }
             Section::Task => {

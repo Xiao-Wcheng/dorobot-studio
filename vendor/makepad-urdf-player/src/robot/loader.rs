@@ -522,10 +522,29 @@ fn load_mesh_for_visual(
         .unwrap_or(relative);
     let fallback_path = format!("{}/{}", assets_base, filename_only);
 
-    let mesh_path = if Path::new(&full_path).exists() {
+    let mesh_path = if Path::new(&full_path).is_file() {
         full_path
-    } else {
+    } else if Path::new(&fallback_path).is_file() {
         fallback_path
+    } else {
+        // Linux ext4 is case-sensitive while Windows URDFs mix `.STL`/`.stl`.
+        let resolve_ci = |candidate: &str| -> Option<String> {
+            let p = Path::new(candidate);
+            let parent = p.parent()?;
+            let target = p.file_name()?.to_str()?;
+            let entries = std::fs::read_dir(parent).ok()?;
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if name.eq_ignore_ascii_case(target) && entry.path().is_file() {
+                        return Some(entry.path().to_string_lossy().replace('\\', "/"));
+                    }
+                }
+            }
+            None
+        };
+        resolve_ci(&full_path)
+            .or_else(|| resolve_ci(&fallback_path))
+            .unwrap_or(fallback_path)
     };
 
     let mut mesh = match virtual_asset(filename_only) {

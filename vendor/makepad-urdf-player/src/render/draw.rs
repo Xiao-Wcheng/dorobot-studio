@@ -183,7 +183,11 @@ script_mod! {
             self.v_world_clip = vec4(world.x, world.y, world.z, 1.0)
             let view_pos = self.draw_pass.camera_view * world
             self.v_view_depth = -view_pos.z
-            self.vertex_pos = self.draw_pass.camera_projection * view_pos
+            let mut clip_pos = self.draw_pass.camera_projection * view_pos
+            if self.overlay_bias > 0.5 {
+                clip_pos.z = clip_pos.z * 0.08
+            }
+            self.vertex_pos = clip_pos
         }
 
         pixel: fn() {
@@ -379,7 +383,7 @@ script_mod! {
                 diff_r + spec_key_r + sh * f0_r + spec_env_r,
                 diff_g + spec_key_g + sh * f0_g + spec_env_g,
                 diff_b + spec_key_b + sh * f0_b + spec_env_b,
-                self.color.w
+                1.0
             )
         }
 
@@ -442,6 +446,9 @@ script_mod! {
             // its opacity scaled by how much it lost, so it reads as thinner
             // and fainter rather than as a blurred band.
             let cam = self.cam_world()
+            if cam.y < self.plane_y {
+                return vec4(0.0, 0.0, 0.0, 0.0)
+            }
             let to_frag = self.v_world - cam
             let dist = max(length(to_frag), 0.0001)
             let cam_h = max(abs(cam.y - self.plane_y), 0.001)
@@ -734,6 +741,10 @@ pub struct DrawGridPlane {
     pub debug_shadow: f32,
     #[live(1.0)]
     pub depth_clip: f32,
+    /// >0.5 renders Gizmo/triad overlay geometry in front of opaque props while
+    /// preserving relative depth order among the overlay axes.
+    #[live(0.0)]
+    pub overlay_bias: f32,
 }
 
 impl DrawGridPlane {
@@ -857,6 +868,10 @@ pub struct DrawRobotMesh {
     pub shadow_flip: f32,
     #[live(1.0)]
     pub depth_clip: f32,
+    /// >0.5 renders Gizmo/triad overlay geometry in front of opaque props while
+    /// preserving relative depth order among the overlay axes.
+    #[live(0.0)]
+    pub overlay_bias: f32,
 }
 
 impl DrawRobotMesh {

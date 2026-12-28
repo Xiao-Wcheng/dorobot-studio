@@ -380,3 +380,38 @@ fn bundled_g1_description_import_and_real_mesh_preview() {
     );
     fs::write(root.join("receipt.json"),serde_json::to_vec_pretty(&serde_json::json!({"passed":true,"description":asset,"loaded_links":model.links.len(),"visual_links":model.links.iter().filter(|l|l.mesh_data.is_some()).count(),"source_urdf_sha256":hash(&original),"original_xml_unchanged":true,"physics_or_training_started":false})).unwrap()).unwrap();
 }
+
+#[test]
+fn red_green_g38_resolves_real_builtin_urdfs_across_profiles() {
+    let data_dir = crate::runtime::root().join("data");
+    for profile in [
+        "unitree_g1_23dof_dex1",
+        "unitree_g1_23dof_dex1_sim",
+        "unitree_g1_23dof_dex1_real",
+        "zealot-g1-walk23",
+        "adora_nano",
+        "dora_max",
+        "so101_follower",
+        "rebot_b601_rs",
+        "so100",
+    ] {
+        let spec = resolve_builtin_robot_model(&[data_dir.clone()], profile)
+            .unwrap_or_else(|| panic!("expected built-in model for profile {profile}"));
+        assert!(spec.model_path.is_file(), "missing {}", spec.model_path.display());
+        assert!(dir_has_mesh_files(&spec.assets_dir), "empty meshes in {}", spec.assets_dir.display());
+    }
+    let (g1_robot, is_proxy) =
+        load_robot_for_profile_or_asset(&data_dir, "unitree_g1_23dof_dex1_sim", None).unwrap();
+    assert!(!is_proxy, "G1 workbench must load real URDF meshes, not proxy");
+    let movable = g1_robot.joints.iter().filter(|j| j.is_movable()).count();
+    assert!(movable >= 23, "expected >=23 movable G1 joints, got {movable}");
+    let real_mesh_links = g1_robot
+        .links
+        .iter()
+        .filter(|l| l.mesh_data.as_ref().is_some_and(|m| m.vertex_count() > 48))
+        .count();
+    assert!(
+        real_mesh_links > 20,
+        "expected >20 real STL mesh links in g1_workbench (no 5cm fallback cubes), got {real_mesh_links}"
+    );
+}
