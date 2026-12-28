@@ -1,13 +1,12 @@
 use dorobot_plugin_dviz::{DvizNavPanel, DvizSession, SessionOptions};
 use dorobot_studio_core::{
     api::Backend,
+    i18n::Language,
     ui::frame::{self, Themed},
 };
 use dorobot_studio_plugin::*;
 use std::sync::Arc;
 
-mod nav_service;
-mod service_navigation;
 mod cancel;
 mod cloud_panel;
 mod evaluation_page;
@@ -15,25 +14,27 @@ mod mapping_client;
 mod mapping_panel;
 mod maps_page;
 mod monitor_page;
+mod nav_service;
 mod playback_page;
 mod plugins_page;
 mod replay;
+mod service_navigation;
 mod service_panels;
 mod service_settings;
 mod service_tasks;
 mod settings;
 mod viewport;
 
-use nav_service::Connection;
-use service_navigation::ServiceNavigation;
 use cancel::NavCancellation;
 use cloud_panel::CloudPanel;
 use evaluation_page::EvaluationPage;
 use mapping_panel::{update_label, MappingPanel};
 use maps_page::MapsPage;
 use monitor_page::MonitorPage;
+use nav_service::Connection;
 use playback_page::PlaybackPage;
 use plugins_page::PluginsPage;
+use service_navigation::ServiceNavigation;
 use service_panels::{ServiceMonitor, ServicePlugins};
 use service_tasks::ServiceTasks;
 use settings::SettingsPage;
@@ -194,6 +195,9 @@ struct Console {
     nav_cloud: CloudPanel,
     service_navigation: ServiceNavigation,
     nav: Connection,
+    // Only Maps and Navigation use this private adapter. The existing mapping
+    // launcher retains its own live/replay confirmation and sensor ownership.
+    local_nav: Option<Result<nav_service::Api, String>>,
     service_tasks: ServiceTasks,
     evaluation: EvaluationPage,
     monitor: MonitorPage,
@@ -338,32 +342,65 @@ impl Console {
         let cx = vm.cx_mut();
         cx.widget_tree_mark_dirty(mount.widget_uid());
         let mut nav = Connection::default();
-        if let Some(address) = nav_service::configured_origin() {
-            nav.attach(&address);
+        let mut service_navigation =
+            ServiceNavigation::new(cx, root.widget(cx, ids!(service_navigation)));
+        let demo = std::env::args_os().any(|arg| arg == "--demo");
+        let local_nav = match (
+            std::env::var_os("DOROBOT_STUDIO_OFFLINE_NAV"),
+            std::env::var_os("DOROBOT_STUDIO_LOCAL_NAV"),
+        ) {
+            (None, None) => None,
+            (Some(url), None) if demo => Some(nav_service::Api::new(&url.to_string_lossy())),
+            (None, Some(url)) if !demo => Some(
+                nav_service::Api::new(&url.to_string_lossy()).and_then(|api| {
+                    let session = std::env::var("DOROBOT_STUDIO_LOCAL_SESSION")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .ok_or("Missing local Studio session")?;
+                    service_navigation.local_session = Some(session);
+                    service_navigation.max_ui.field =
+                        std::env::var("DOROBOT_STUDIO_MAX_FIELD").as_deref() == Ok("1");
+                    Ok(api)
+                }),
+            ),
+            _ => Some(Err(
+                "Invalid local navigation mode. Use the Studio launcher.".into(),
+            )),
+        };
+        if local_nav.is_none() {
+            if let Some(address) = nav_service::configured_origin() {
+                nav.attach(&address);
+            }
         }
+        let mut mapping = MappingPanel::new(cx, root.widget(cx, ids!(mapping_page)));
+        mapping.offline = local_nav.is_some() && service_navigation.local_session.is_none();
+        let mut maps = MapsPage::new(cx, root.widget(cx, ids!(maps_page)));
+        maps.read_only = local_nav.is_some();
         let settings_page = root.widget(cx, ids!(settings_page));
         let settings_links = root.widget(cx, ids!(settings_links));
         Self {
-            mapping: MappingPanel::new(cx, root.widget(cx, ids!(mapping_page))),
+            mapping,
             playback: PlaybackPage::new(cx, root.widget(cx, ids!(playback_page))),
-            maps: MapsPage::new(cx, root.widget(cx, ids!(maps_page))),
+            maps,
             evaluation: EvaluationPage::new(cx, root.widget(cx, ids!(evaluation_page))),
             monitor: MonitorPage::new(cx, root.widget(cx, ids!(native_monitor))),
             plugins: PluginsPage::new(root.widget(cx, ids!(native_plugins))),
             service_monitor: ServiceMonitor::new(root.widget(cx, ids!(service_monitor))),
             service_tasks: ServiceTasks::new(root.widget(cx, ids!(service_tasks))),
             service_plugins: ServicePlugins::new(root.widget(cx, ids!(service_plugins))),
-            service_navigation: ServiceNavigation::new(
-                cx,
-                root.widget(cx, ids!(service_navigation)),
-            ),
+            service_navigation,
             nav,
             settings: SettingsPage::new(cx, settings_page, settings_links),
             root,
             navigation,
             nav_cloud: CloudPanel::new(viewport),
             session,
-            cancellation: NavCancellation::configured(),
+            cancellation: if local_nav.is_none() {
+                NavCancellation::configured()
+            } else {
+                None
+            },
+            local_nav,
             page: Page::Mapping,
             settings_return: Page::Mapping,
             nav_version: None,
@@ -375,7 +412,7 @@ impl Console {
     }
 
     fn show_page(&mut self, cx: &mut Cx, page: Page) {
-        if self.page == page {
+        if self.page == page || (self.local_nav.is_some() && page == Page::Settings) {
             return;
         }
         self.suspend(cx);
@@ -401,7 +438,7 @@ impl Console {
 
     fn show_navigation_source(&self, cx: &mut Cx) {
         let replay = self.mapping.is_replay();
-        let service = self.nav.api.is_some();
+        let service = self.nav.api.is_some() || self.local_nav.is_some();
         self.root
             .widget(cx, ids!(service_navigation))
             .set_visible(cx, service);
@@ -445,7 +482,9 @@ impl Console {
             Page::Mapping => self.mapping.suspend(cx),
             Page::Playback => self.playback.suspend(cx),
             Page::Maps => self.maps.suspend(cx),
-            Page::Navigation if self.nav.api.is_some() => self.service_navigation.suspend(cx),
+            Page::Navigation if self.nav.api.is_some() || self.local_nav.is_some() => {
+                self.service_navigation.suspend(cx)
+            }
             Page::Navigation => self.nav_cloud.suspend(cx),
             Page::Evaluation => self.evaluation.suspend(cx),
             Page::Monitor | Page::Plugins | Page::Settings => {}
@@ -657,14 +696,57 @@ impl PluginPanel for Console {
         }
         let light = frame::light_mode();
         self.theme(cx, light);
-        let api = self.nav.api.as_ref();
+        let mut api = self.nav.api.as_ref();
         self.service_tasks.sync(cx, api);
+        if let Some(local_nav) = &self.local_nav {
+            let zh = context.language == Language::Chinese;
+            update_label(
+                cx,
+                &self.root,
+                ids!(rail_title),
+                match (self.service_navigation.local_session.is_some(), zh) {
+                    (true, true) if self.service_navigation.max_ui.field => "Max · 实车模式",
+                    (true, false) if self.service_navigation.max_ui.field => "Max · Field",
+                    (true, true) => "本机 · 无底盘控制",
+                    (true, false) => "Local · No drive",
+                    (false, true) => "离线仿真",
+                    (false, false) => "Offline sim",
+                },
+            );
+            self.root
+                .widget(cx, ids!(settings_tab))
+                .set_visible(cx, false);
+            if matches!(self.page, Page::Maps | Page::Navigation) {
+                match local_nav {
+                    Ok(local) => api = Some(local),
+                    Err(error) => {
+                        if self.page == Page::Maps {
+                            self.maps.show_offline(cx, zh);
+                            update_label(cx, &self.root, ids!(maps_page.catalog_status), error);
+                        } else {
+                            self.show_connection_error(cx, error);
+                        }
+                        return;
+                    }
+                }
+                self.service_navigation.offline_language = Some(context.language);
+                if self.page == Page::Navigation {
+                    self.show_navigation_source(cx);
+                }
+            }
+        }
         match self.page {
-            Page::Mapping => self.mapping.sync_nav(cx, api),
+            Page::Mapping => self.mapping.sync_nav(cx, api, context.language),
             Page::Playback => self.playback.sync_nav(cx, api),
             Page::Maps => {
+                if self.service_navigation.local_session.is_some() {
+                    self.maps.set_local_language(cx, context.language);
+                }
                 self.maps.sync_nav(cx, api);
-                if api.is_none() {
+                if self.local_nav.is_some() {
+                    self.maps
+                        .show_offline(cx, context.language == Language::Chinese);
+                } else if api.is_none() {
                     self.maps.sync(cx, &self.session.snapshot());
                     let navigation = self.root.button(cx, ids!(maps_page.open_navigation));
                     let text = if self.mapping.is_replay() {
@@ -717,11 +799,24 @@ impl PluginPanel for Console {
                 }
             }
         }
-        let api = self.nav.api.as_ref().map(nav_service::Api::for_actions);
+        let api = if let Some(local_nav) = self
+            .local_nav
+            .as_ref()
+            .filter(|_| matches!(self.page, Page::Maps | Page::Navigation))
+        {
+            let Ok(local) = local_nav else { return false };
+            Some(local.for_actions())
+        } else {
+            let api = self.nav.api.as_ref().map(nav_service::Api::for_actions);
+            if api
+                .as_ref()
+                .is_some_and(|api| self.service_tasks.actions(cx, actions, api))
+            {
+                return true;
+            }
+            api
+        };
         let api = api.as_ref();
-        if api.is_some_and(|api| self.service_tasks.actions(cx, actions, api)) {
-            return true;
-        }
         match self.page {
             Page::Mapping => self.mapping.nav_actions(cx, actions, api),
             Page::Playback => self.playback.nav_actions(cx, actions, api),
