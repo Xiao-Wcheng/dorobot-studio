@@ -1,0 +1,2524 @@
+{
+  "files_sha256": {
+    "agibot_a3": "1592c9ceadae34b0605291e0c9ada7210892787584d56531f630bb60ea648629",
+    "agibot_a3_vlm_nav": "13ba3dec9705ff1f1e0dc3cdc394cdba8bbeba19f36eaa57ed2391fbbdca2801",
+    "deeprobotics_dog": "e02e3342c0c11ca2188844a1aed54bfebc10707a8c10d431e1e0728d2b1c4abc",
+    "dora_max": "66ef7d08eb6f8763481bf9cd14ec12452cd63a1f01ee408f8384da85760d3016",
+    "g1_23dof_u1": "744948e42d0f85f9ed6f04b205da21b60b7cdd77ca9b7a17c33a713042c69ca8",
+    "g1_29dof": "c840b4e5fba25f7bbe22da596089410391b2eeaafbbd167a53b93d6cd7d87a2b",
+    "q1": "693fa2bebd3c14b198643b65a73f32e1836edb247a9e19525eef584034c8141d",
+    "rebot_b601_rs": "7ed83ade15027d905f14f72537f13dbeb6c82f6e45ff8a081e1be6d2fe051e89",
+    "unitree_g1_23dof_dex1": "786c30ed55db951d0e5f6c5c6ca064d3b93d11ec7f9405dad1cbcf4027d0eeaa",
+    "unitree_g1_23dof_dex1_isaac_controllers": "ad3767f2b9a087947dbfe8fdb63b7722645cb99203021c3f47d78c729821b850",
+    "unitree_g1_23dof_dex1_real": "991f56873663e23d2d5bf999b09331060261c4a6ecfc0b6c503c1ca5c0fe3233",
+    "unitree_g1_23dof_dex1_real_bringup": "acc786b86784436faa66725bb1b275bb0ebc7dfc5f396f38c65fa98cf380a4da",
+    "unitree_g1_23dof_dex1_real_r0": "c1d33534ddc441e0323a0d50a8165a80e65e3edfe4284250638d0a52fffbee56"
+  },
+  "profiles": {
+    "agibot_a3": {
+      "action_dim": 16,
+      "action_lower": [
+        -2.8,
+        -1.8,
+        -2.5,
+        -2.0,
+        -2.5,
+        -1.6,
+        -1.6,
+        -2.8,
+        -1.8,
+        -2.5,
+        -2.0,
+        -2.5,
+        -1.6,
+        -1.6,
+        0.0,
+        0.0
+      ],
+      "action_upper": [
+        2.8,
+        1.8,
+        2.5,
+        2.0,
+        2.5,
+        1.6,
+        1.6,
+        2.8,
+        1.8,
+        2.5,
+        2.0,
+        2.5,
+        1.6,
+        1.6,
+        0.08,
+        0.08
+      ],
+      "capability_scope": {
+        "downgrade_notes": "Current physical Agibot A3 unit has no dexterous hand or gripper; real deployment defaults to agibot_a3_vlm_nav (VLM scene understanding + high-level cmd_vel) unless optional arms/grippers are installed.",
+        "downgrade_profile": "agibot_a3_vlm_nav",
+        "real_default_capabilities": [
+          "vlm_scene_understanding",
+          "high_level_navigation"
+        ],
+        "sim_capabilities": [
+          "bimanual_manipulation",
+          "vlm_scene_understanding",
+          "high_level_navigation"
+        ]
+      },
+      "control_mode": "joint_position",
+      "control_topic": "agibot_a3/arm_commands",
+      "description": "Agibot A3 simulation / optional-arm full profile (real hardware without grippers downgrades to agibot_a3_vlm_nav)",
+      "hardware_notes": "PLACEHOLDER simulation/optional-arm profile awaiting Agibot A3 URDF and SDK topic specification.",
+      "joint_names": [
+        "left_j1",
+        "left_j2",
+        "left_j3",
+        "left_j4",
+        "left_j5",
+        "left_j6",
+        "left_j7",
+        "right_j1",
+        "right_j2",
+        "right_j3",
+        "right_j4",
+        "right_j5",
+        "right_j6",
+        "right_j7",
+        "left_gripper",
+        "right_gripper"
+      ],
+      "max_delta_per_step": [
+        0.15,
+        0.15,
+        0.15,
+        0.15,
+        0.2,
+        0.2,
+        0.2,
+        0.15,
+        0.15,
+        0.15,
+        0.15,
+        0.2,
+        0.2,
+        0.2,
+        0.02,
+        0.02
+      ],
+      "profile_status": "placeholder_pending_hardware_specs",
+      "required_cameras": [
+        "head",
+        "left_wrist",
+        "right_wrist"
+      ],
+      "robot_type": "agibot_a3",
+      "state_action_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15
+      ],
+      "state_dim": 16,
+      "units": [
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "m",
+        "m"
+      ]
+    },
+    "agibot_a3_vlm_nav": {
+      "action_dim": 3,
+      "action_lower": [
+        -0.5,
+        -0.3,
+        -0.6
+      ],
+      "action_upper": [
+        0.8,
+        0.3,
+        0.6
+      ],
+      "capability_scope": {
+        "downgrade_notes": "Downgraded real-hardware profile for Agibot A3 units without grippers. Manipulation models requiring bimanual_manipulation are rejected at load time.",
+        "downgrade_profile": null,
+        "real_default_capabilities": [
+          "vlm_scene_understanding",
+          "high_level_navigation"
+        ],
+        "sim_capabilities": [
+          "vlm_scene_understanding",
+          "high_level_navigation"
+        ]
+      },
+      "control_mode": "velocity",
+      "control_topic": "agibot_a3/cmd_vel",
+      "description": "Agibot A3 real-hardware default downgrade profile (no gripper; VLM scene understanding + bounded cmd_vel)",
+      "hardware_notes": "PLACEHOLDER velocity bounds awaiting Agibot A3 high-level locomotion SDK confirmation.",
+      "joint_names": [
+        "vx",
+        "vy",
+        "wz"
+      ],
+      "max_delta_per_step": [
+        0.15,
+        0.1,
+        0.2
+      ],
+      "profile_status": "placeholder_pending_hardware_specs",
+      "required_cameras": [
+        "head"
+      ],
+      "robot_type": "agibot_a3_vlm_nav",
+      "state_action_indices": [
+        0,
+        1,
+        2
+      ],
+      "state_dim": 3,
+      "units": [
+        "m/s",
+        "m/s",
+        "rad/s"
+      ]
+    },
+    "deeprobotics_dog": {
+      "action_dim": 3,
+      "action_lower": [
+        -0.8,
+        -0.5,
+        -1.0
+      ],
+      "action_upper": [
+        1.2,
+        0.5,
+        1.0
+      ],
+      "capability_scope": {
+        "downgrade_notes": "Quadruped platform uses VLM scene understanding and bounded cmd_vel fallback.",
+        "downgrade_profile": null,
+        "real_default_capabilities": [
+          "vlm_scene_understanding",
+          "high_level_navigation"
+        ],
+        "sim_capabilities": [
+          "vlm_scene_understanding",
+          "high_level_navigation"
+        ]
+      },
+      "control_mode": "velocity",
+      "control_topic": "deeprobotics/cmd_vel",
+      "description": "DeepRobotics quadruped high-level velocity control placeholder profile (VLM fallback + bounded cmd_vel)",
+      "hardware_notes": "PLACEHOLDER profile awaiting exact DeepRobotics quadruped model (Lite3/X30/M20) SDK velocity limits and topic name.",
+      "joint_names": [
+        "vx",
+        "vy",
+        "wz"
+      ],
+      "max_delta_per_step": [
+        0.25,
+        0.2,
+        0.3
+      ],
+      "profile_status": "placeholder_pending_hardware_specs",
+      "required_cameras": [
+        "head"
+      ],
+      "robot_type": "deeprobotics_dog",
+      "state_action_indices": [
+        0,
+        1,
+        2
+      ],
+      "state_dim": 3,
+      "units": [
+        "m/s",
+        "m/s",
+        "rad/s"
+      ]
+    },
+    "dora_max": {
+      "action_dim": 17,
+      "action_lower": [
+        -0.6,
+        -0.4,
+        -0.8,
+        -2.8,
+        -1.8,
+        -2.4,
+        -2.8,
+        -1.8,
+        -2.8,
+        0.0,
+        -2.8,
+        -1.8,
+        -2.4,
+        -2.8,
+        -1.8,
+        -2.8,
+        0.0
+      ],
+      "action_upper": [
+        0.8,
+        0.4,
+        0.8,
+        2.8,
+        1.8,
+        2.4,
+        2.8,
+        1.8,
+        2.8,
+        0.08,
+        2.8,
+        1.8,
+        2.4,
+        2.8,
+        1.8,
+        2.8,
+        0.08
+      ],
+      "capability_scope": {
+        "downgrade_notes": "In-house wheeled dual-arm robot with full control ownership; primary real-hardware target for closed-loop navigation and grasping.",
+        "downgrade_profile": null,
+        "real_default_capabilities": [
+          "bimanual_manipulation",
+          "high_level_navigation",
+          "vlm_scene_understanding"
+        ],
+        "sim_capabilities": [
+          "bimanual_manipulation",
+          "high_level_navigation",
+          "vlm_scene_understanding"
+        ]
+      },
+      "control_groups": [
+        {
+          "control_mode": "velocity",
+          "control_topic": "dora_max/cmd_vel",
+          "name": "base",
+          "slice": [
+            0,
+            3
+          ],
+          "units": [
+            "m/s",
+            "m/s",
+            "rad/s"
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "dora_max/left_arm_commands",
+          "name": "left_arm",
+          "slice": [
+            3,
+            10
+          ],
+          "units": [
+            "rad",
+            "rad",
+            "rad",
+            "rad",
+            "rad",
+            "rad",
+            "m"
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "dora_max/right_arm_commands",
+          "name": "right_arm",
+          "slice": [
+            10,
+            17
+          ],
+          "units": [
+            "rad",
+            "rad",
+            "rad",
+            "rad",
+            "rad",
+            "rad",
+            "m"
+          ]
+        }
+      ],
+      "control_mode": "composite_wheeled_dual_arm",
+      "control_topic": "dora_max/whole_body_commands",
+      "description": "DORA MAX self-developed wheeled dual-arm mobile manipulator (primary real-robot navigation + grasping platform)",
+      "hardware_notes": "PLACEHOLDER profile awaiting DORA MAX URDF, exact arm DoF/limits, wheeled base kinematics, and controller bridge topics.",
+      "joint_names": [
+        "base_vx",
+        "base_vy",
+        "base_wz",
+        "left_j1",
+        "left_j2",
+        "left_j3",
+        "left_j4",
+        "left_j5",
+        "left_j6",
+        "left_gripper",
+        "right_j1",
+        "right_j2",
+        "right_j3",
+        "right_j4",
+        "right_j5",
+        "right_j6",
+        "right_gripper"
+      ],
+      "max_delta_per_step": [
+        0.15,
+        0.1,
+        0.2,
+        0.15,
+        0.15,
+        0.15,
+        0.2,
+        0.2,
+        0.25,
+        0.02,
+        0.15,
+        0.15,
+        0.15,
+        0.2,
+        0.2,
+        0.25,
+        0.02
+      ],
+      "profile_status": "placeholder_pending_hardware_specs",
+      "required_cameras": [
+        "head",
+        "left_wrist",
+        "right_wrist"
+      ],
+      "robot_type": "dora_max",
+      "state_action_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16
+      ],
+      "state_dim": 17,
+      "units": [
+        "m/s",
+        "m/s",
+        "rad/s",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "m",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "m"
+      ]
+    },
+    "g1_23dof_u1": {
+      "action_dim": 12,
+      "action_lower": [
+        -3.0892,
+        -1.5882,
+        -2.618,
+        -1.0472,
+        -1.972222054,
+        -3.0892,
+        -2.2515,
+        -2.618,
+        -1.0472,
+        -1.972222054,
+        0.0,
+        0.0
+      ],
+      "action_upper": [
+        2.6704,
+        2.2515,
+        2.618,
+        2.0944,
+        1.972222054,
+        2.6704,
+        1.5882,
+        2.618,
+        2.0944,
+        1.972222054,
+        0.08004475319923553,
+        0.08004475319923553
+      ],
+      "capability_scope": {
+        "downgrade_notes": "Studio simulation verifies 12-action dual-arm ACT (g1-23dof-rev-1-0-dex1-3cam-candidate-v1). Real G1 upper-body SDK / gripper permissions are pending on-site field inspection; real locomotion uses LocoClient.SetVelocity (configs/g1.yaml) and never raw rt/lowcmd.",
+        "downgrade_profile": null,
+        "real_default_capabilities": [
+          "vlm_scene_understanding",
+          "high_level_navigation"
+        ],
+        "sim_capabilities": [
+          "bimanual_manipulation",
+          "vlm_scene_understanding",
+          "high_level_navigation"
+        ]
+      },
+      "control_mode": "joint_position",
+      "control_topic": "g1/arm_commands",
+      "description": "Unitree G1 U1 (23-DoF) upper-body dual-arm + Dex1 gripper manipulation profile (12 actions, aligned with Studio act-contract.json)",
+      "hardware_notes": "Action order, _joint names, 3 cameras (head/left_wrist/right_wrist), and joint/aperture limits match dorobot-studio act-contract.json (g1-23dof-rev-1-0-dex1-3cam-candidate-v1). No real G1 arm consumer node exists in dorobot yet; hardware_unverified until field SDK check.",
+      "joint_names": [
+        "left_shoulder_pitch_joint",
+        "left_shoulder_roll_joint",
+        "left_shoulder_yaw_joint",
+        "left_elbow_joint",
+        "left_wrist_roll_joint",
+        "right_shoulder_pitch_joint",
+        "right_shoulder_roll_joint",
+        "right_shoulder_yaw_joint",
+        "right_elbow_joint",
+        "right_wrist_roll_joint",
+        "left_gripper",
+        "right_gripper"
+      ],
+      "max_delta_per_step": [
+        0.25,
+        0.25,
+        0.25,
+        0.25,
+        0.3,
+        0.25,
+        0.25,
+        0.25,
+        0.25,
+        0.3,
+        0.03,
+        0.03
+      ],
+      "profile_status": "sim_verified_hardware_unverified",
+      "required_cameras": [
+        "head",
+        "left_wrist",
+        "right_wrist"
+      ],
+      "robot_type": "g1_23dof_u1",
+      "state_action_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11
+      ],
+      "state_dim": 12,
+      "units": [
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "m",
+        "m"
+      ]
+    },
+    "g1_29dof": {
+      "action_dim": 16,
+      "action_lower": [
+        -3.0892,
+        -1.5882,
+        -2.618,
+        -1.0472,
+        -1.9722,
+        -1.6144,
+        -1.6144,
+        -3.0892,
+        -2.2515,
+        -2.618,
+        -1.0472,
+        -1.9722,
+        -1.6144,
+        -1.6144,
+        0.0,
+        0.0
+      ],
+      "action_upper": [
+        2.6704,
+        2.2515,
+        2.618,
+        2.0944,
+        1.9722,
+        1.6144,
+        1.6144,
+        2.6704,
+        1.5882,
+        2.618,
+        2.0944,
+        1.9722,
+        1.6144,
+        1.6144,
+        0.08,
+        0.08
+      ],
+      "capability_scope": {
+        "downgrade_notes": "URDF limits aligned with G1 29-DoF 7-DoF arms; real upper-body/gripper SDK permissions pending on-site field check.",
+        "downgrade_profile": null,
+        "real_default_capabilities": [
+          "vlm_scene_understanding",
+          "high_level_navigation"
+        ],
+        "sim_capabilities": [
+          "bimanual_manipulation",
+          "vlm_scene_understanding",
+          "high_level_navigation"
+        ]
+      },
+      "control_mode": "joint_position",
+      "control_topic": "g1/arm_commands",
+      "description": "Unitree G1 29-DoF upper-body dual-arm + grippers manipulation profile (16 actions)",
+      "hardware_notes": "Unified [L7, R7, L_grip, R_grip] ordering consistent with g1_23dof_u1.json; hardware_unverified until field check.",
+      "joint_names": [
+        "left_shoulder_pitch_joint",
+        "left_shoulder_roll_joint",
+        "left_shoulder_yaw_joint",
+        "left_elbow_joint",
+        "left_wrist_roll_joint",
+        "left_wrist_pitch_joint",
+        "left_wrist_yaw_joint",
+        "right_shoulder_pitch_joint",
+        "right_shoulder_roll_joint",
+        "right_shoulder_yaw_joint",
+        "right_elbow_joint",
+        "right_wrist_roll_joint",
+        "right_wrist_pitch_joint",
+        "right_wrist_yaw_joint",
+        "left_gripper",
+        "right_gripper"
+      ],
+      "max_delta_per_step": [
+        0.25,
+        0.25,
+        0.25,
+        0.25,
+        0.3,
+        0.3,
+        0.3,
+        0.25,
+        0.25,
+        0.25,
+        0.25,
+        0.3,
+        0.3,
+        0.3,
+        0.03,
+        0.03
+      ],
+      "profile_status": "sim_verified_hardware_unverified",
+      "required_cameras": [
+        "head",
+        "left_wrist",
+        "right_wrist"
+      ],
+      "robot_type": "g1_29dof",
+      "state_action_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15
+      ],
+      "state_dim": 16,
+      "units": [
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "m",
+        "m"
+      ]
+    },
+    "q1": {
+      "action_dim": 3,
+      "action_lower": [
+        -0.5,
+        -0.3,
+        -0.6
+      ],
+      "action_upper": [
+        0.8,
+        0.3,
+        0.6
+      ],
+      "capability_scope": {
+        "downgrade_notes": "Defaults to VLM scene understanding + bounded high-level velocity until Q1 URDF and arm/gripper specs are delivered.",
+        "downgrade_profile": null,
+        "real_default_capabilities": [
+          "vlm_scene_understanding",
+          "high_level_navigation"
+        ],
+        "sim_capabilities": [
+          "vlm_scene_understanding",
+          "high_level_navigation"
+        ]
+      },
+      "control_mode": "velocity",
+      "control_topic": "q1/cmd_vel",
+      "description": "Q1 embodied robot placeholder profile (VLM fallback pending vendor hardware specs)",
+      "hardware_notes": "PLACEHOLDER profile awaiting Q1 vendor URDF, joint limits, and controller topic specification.",
+      "joint_names": [
+        "vx",
+        "vy",
+        "wz"
+      ],
+      "max_delta_per_step": [
+        0.15,
+        0.1,
+        0.2
+      ],
+      "profile_status": "placeholder_pending_hardware_specs",
+      "required_cameras": [
+        "head"
+      ],
+      "robot_type": "q1",
+      "state_action_indices": [
+        0,
+        1,
+        2
+      ],
+      "state_dim": 3,
+      "units": [
+        "m/s",
+        "m/s",
+        "rad/s"
+      ]
+    },
+    "rebot_b601_rs": {
+      "action_dim": 7,
+      "action_lower": [
+        -2.5307,
+        0.0,
+        0.0,
+        0.0,
+        -1.57,
+        -2.2689,
+        0.0
+      ],
+      "action_upper": [
+        2.5307,
+        0.6,
+        1.6,
+        1.57,
+        1.57,
+        2.2689,
+        1.0
+      ],
+      "control_groups": [
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "arm",
+          "slice": [
+            0,
+            6
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "gripper",
+          "slice": [
+            6,
+            7
+          ]
+        }
+      ],
+      "control_mode": "joint_position",
+      "control_topic": "action_joint",
+      "description": "reBot B601-RS 6-DoF arm + gripper, 7-D joint-position vector",
+      "gate": {
+        "action_timeout_ms": 100,
+        "allow_mock_source": false,
+        "approach_tolerance": 0.02,
+        "approach_velocity": [
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.5
+        ],
+        "teleop_modes": [
+          "xr"
+        ],
+        "verb_aliases": {}
+      },
+      "hardware_notes": "Joint-position profile for the reBot B601-RS 6-DoF arm plus gripper (7-D). action_lower/upper[:6] are copied from configs/arms/b601_rs_stage_safe.arm.yaml (joint2 [0,0.6], joint3 [0,1.6], joint4 [0,1.57]); gripper is [0,1] with 1 = open, matching dora-moveit EndEffectorCommand. max_delta_per_step: 0.007 rad per step at 50 Hz = 0.35 rad/s, equal to the stage-safe velocity limit; gripper 0.04. The gripper position is only refreshed with arm_status at 10 Hz, so the gripper dimension of observation.state lags by up to 100 ms (spec 7.4). teleop.workspace_box [[0.15,0.35],[-0.25,0.25],[0.08,0.45]] (m, base frame): derived from the P9.2 measured box 0.15,-0.25,0.032,0.50,0.25,0.50; the box floor is raised to 0.08 because the gripper body sits about 4 cm below the tool point; the x upper edge is 0.35 because the Task 5 FK scan gives a max reachable x of about 0.351-0.354 m at every z band (0.334 m at z 0.08-0.15 m), and a box edge beyond that would turn out-of-reach targets into IK failures instead of clamped targets. Bindings: the left controller X button is reported by WebXR as left aButton. P1 status is whatever R2 step 1 confirms; limits and directions are UNVERIFIED on the arm until then.",
+      "joint_names": [
+        "joint1",
+        "joint2",
+        "joint3",
+        "joint4",
+        "joint5",
+        "joint6",
+        "gripper"
+      ],
+      "max_delta_per_step": [
+        0.007,
+        0.007,
+        0.007,
+        0.007,
+        0.007,
+        0.007,
+        0.04
+      ],
+      "recording": {
+        "anchor_camera": "camera_front_rgb",
+        "cameras": [
+          "camera_front_rgb",
+          "camera_wrist_rgb"
+        ],
+        "fps": 30
+      },
+      "required_cameras": [
+        "camera_front_rgb",
+        "camera_wrist_rgb"
+      ],
+      "robot_type": "rebot_b601_rs",
+      "state_dim": 7,
+      "teleop": {
+        "bindings": {
+          "BOTH_PALMS_STOP": "button:left_a",
+          "RECORD_TOGGLE": "button:right_a",
+          "SKIP_EPISODE": "button:right_b"
+        },
+        "chain": "main",
+        "clutch": "controller_grip",
+        "description": "../arms/b601_rs_stage_safe.arm.yaml",
+        "gripper_joints": {
+          "right": {
+            "closed": 0.0,
+            "joint": "gripper",
+            "open": 1.0
+          }
+        },
+        "hand": "right",
+        "head_height": 0.42,
+        "ik_every_n_ticks": 1,
+        "ik_max_iterations": 4,
+        "ik_orientation_tolerance": 0.17,
+        "ik_position_tolerance": 0.005,
+        "max_joint_jump": 0.3,
+        "mock_joints": [
+          "joint1",
+          "joint5"
+        ],
+        "motion_scale": 1.0,
+        "orientation": "full",
+        "retargeter": "chain_ik",
+        "workspace_box": [
+          [
+            0.15,
+            0.35
+          ],
+          [
+            -0.25,
+            0.25
+          ],
+          [
+            0.08,
+            0.45
+          ]
+        ],
+        "xr_input": "controllers"
+      },
+      "units": [
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "normalized"
+      ]
+    },
+    "unitree_g1_23dof_dex1": {
+      "action_dim": 25,
+      "action_lower": [
+        -2.53,
+        -0.52,
+        -2.76,
+        -0.09,
+        -0.87,
+        -0.26,
+        -2.53,
+        -2.97,
+        -2.76,
+        -0.09,
+        -0.87,
+        -0.26,
+        -2.62,
+        -3.09,
+        -1.59,
+        -2.62,
+        -1.04,
+        -1.97,
+        -3.09,
+        -2.25,
+        -2.62,
+        -1.04,
+        -1.97,
+        0,
+        0
+      ],
+      "action_upper": [
+        2.87,
+        2.97,
+        2.76,
+        2.88,
+        0.52,
+        0.26,
+        2.87,
+        0.52,
+        2.76,
+        2.88,
+        0.52,
+        0.26,
+        2.62,
+        2.67,
+        2.25,
+        2.62,
+        2.09,
+        1.97,
+        2.67,
+        1.59,
+        2.62,
+        2.09,
+        1.97,
+        1,
+        1
+      ],
+      "control_groups": [
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "left_leg",
+          "slice": [
+            0,
+            6
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "right_leg",
+          "slice": [
+            6,
+            12
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "waist",
+          "slice": [
+            12,
+            13
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "left_arm",
+          "slice": [
+            13,
+            18
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "right_arm",
+          "slice": [
+            18,
+            23
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "grippers",
+          "slice": [
+            23,
+            25
+          ]
+        }
+      ],
+      "control_mode": "joint_position",
+      "control_topic": "action_joint",
+      "description": "Unitree G1 23-DoF + 2x Dex1-1 grippers, 25-D joint-position vector (matches recorder contract 2)",
+      "gate": {
+        "action_timeout_ms": 100,
+        "allow_mock_source": true,
+        "approach_tolerance": 0.1,
+        "approach_velocity": [
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.5,
+          0.5
+        ],
+        "teleop_modes": [
+          "sim",
+          "lowcmd_sim"
+        ],
+        "verb_aliases": {
+          "vendor.unitree.g1.loco.stand_up": "robot.reset",
+          "vendor.unitree.g1.teleop.disable": "robot.teleop.disable",
+          "vendor.unitree.g1.teleop.enable": "robot.teleop.enable"
+        }
+      },
+      "joint_names": [
+        "left_hip_pitch",
+        "left_hip_roll",
+        "left_hip_yaw",
+        "left_knee",
+        "left_ankle_pitch",
+        "left_ankle_roll",
+        "right_hip_pitch",
+        "right_hip_roll",
+        "right_hip_yaw",
+        "right_knee",
+        "right_ankle_pitch",
+        "right_ankle_roll",
+        "waist_yaw",
+        "left_shoulder_pitch",
+        "left_shoulder_roll",
+        "left_shoulder_yaw",
+        "left_elbow",
+        "left_wrist_roll",
+        "right_shoulder_pitch",
+        "right_shoulder_roll",
+        "right_shoulder_yaw",
+        "right_elbow",
+        "right_wrist_roll",
+        "left_dex1_gripper",
+        "right_dex1_gripper"
+      ],
+      "max_delta_per_step": [
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08
+      ],
+      "recording": {
+        "anchor_camera": "head_rgb",
+        "cameras": [
+          "head_rgb",
+          "left_wrist_rgb",
+          "right_wrist_rgb"
+        ],
+        "fps": 30
+      },
+      "required_cameras": [
+        "head_rgb",
+        "left_wrist_rgb",
+        "right_wrist_rgb"
+      ],
+      "robot_type": "unitree_g1_23dof_dex1",
+      "state_dim": 25,
+      "teleop": {
+        "bindings": {
+          "RECORD_TOGGLE": "key:r",
+          "SKIP_EPISODE": "key:x"
+        },
+        "clutch": "none",
+        "mock_joints": [
+          "left_shoulder_pitch",
+          "right_shoulder_pitch"
+        ],
+        "retargeter": "g1_wrist"
+      },
+      "units": [
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "normalized",
+        "normalized"
+      ]
+    },
+    "unitree_g1_23dof_dex1_isaac_controllers": {
+      "action_dim": 25,
+      "action_lower": [
+        -2.53,
+        -0.52,
+        -2.76,
+        -0.09,
+        -0.87,
+        -0.26,
+        -2.53,
+        -2.97,
+        -2.76,
+        -0.09,
+        -0.87,
+        -0.26,
+        -2.62,
+        -3.09,
+        -1.59,
+        -2.62,
+        -1.04,
+        -1.97,
+        -3.09,
+        -2.25,
+        -2.62,
+        -1.04,
+        -1.97,
+        0,
+        0
+      ],
+      "action_upper": [
+        2.87,
+        2.97,
+        2.76,
+        2.88,
+        0.52,
+        0.26,
+        2.87,
+        0.52,
+        2.76,
+        2.88,
+        0.52,
+        0.26,
+        2.62,
+        2.67,
+        2.25,
+        2.62,
+        2.09,
+        1.97,
+        2.67,
+        1.59,
+        2.62,
+        2.09,
+        1.97,
+        1,
+        1
+      ],
+      "control_groups": [
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "left_leg",
+          "slice": [
+            0,
+            6
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "right_leg",
+          "slice": [
+            6,
+            12
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "waist",
+          "slice": [
+            12,
+            13
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "left_arm",
+          "slice": [
+            13,
+            18
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "right_arm",
+          "slice": [
+            18,
+            23
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "grippers",
+          "slice": [
+            23,
+            25
+          ]
+        }
+      ],
+      "control_mode": "joint_position",
+      "control_topic": "action_joint",
+      "description": "Unitree G1 23-DoF + 2x Dex1-1 grippers, 25-D joint-position vector (matches recorder contract 2)",
+      "driver": {
+        "release_stop": {
+          "decel_rad_s2": 40.0,
+          "gap_ms": 60,
+          "reengage_rad": 0.1,
+          "return_max_ms": 20.0
+        }
+      },
+      "gate": {
+        "action_timeout_ms": 100,
+        "allow_mock_source": false,
+        "approach_tolerance": 0.1,
+        "approach_velocity": [
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.5,
+          0.5
+        ],
+        "forward_latch": true,
+        "teleop_modes": [
+          "sim",
+          "lowcmd_sim"
+        ],
+        "verb_aliases": {
+          "vendor.unitree.g1.loco.stand_up": "robot.reset",
+          "vendor.unitree.g1.teleop.disable": "robot.teleop.disable",
+          "vendor.unitree.g1.teleop.enable": "robot.teleop.enable"
+        }
+      },
+      "joint_names": [
+        "left_hip_pitch",
+        "left_hip_roll",
+        "left_hip_yaw",
+        "left_knee",
+        "left_ankle_pitch",
+        "left_ankle_roll",
+        "right_hip_pitch",
+        "right_hip_roll",
+        "right_hip_yaw",
+        "right_knee",
+        "right_ankle_pitch",
+        "right_ankle_roll",
+        "waist_yaw",
+        "left_shoulder_pitch",
+        "left_shoulder_roll",
+        "left_shoulder_yaw",
+        "left_elbow",
+        "left_wrist_roll",
+        "right_shoulder_pitch",
+        "right_shoulder_roll",
+        "right_shoulder_yaw",
+        "right_elbow",
+        "right_wrist_roll",
+        "left_dex1_gripper",
+        "right_dex1_gripper"
+      ],
+      "max_delta_per_step": [
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08
+      ],
+      "recording": {
+        "anchor_camera": "head_rgb",
+        "cameras": [
+          "head_rgb",
+          "left_wrist_rgb",
+          "right_wrist_rgb"
+        ],
+        "controlled_joints": [
+          "waist_yaw",
+          "left_shoulder_pitch",
+          "left_shoulder_roll",
+          "left_shoulder_yaw",
+          "left_elbow",
+          "left_wrist_roll",
+          "right_shoulder_pitch",
+          "right_shoulder_roll",
+          "right_shoulder_yaw",
+          "right_elbow",
+          "right_wrist_roll",
+          "left_dex1_gripper",
+          "right_dex1_gripper"
+        ],
+        "fps": 30
+      },
+      "required_cameras": [
+        "head_rgb",
+        "left_wrist_rgb",
+        "right_wrist_rgb"
+      ],
+      "robot_type": "unitree_g1_23dof_dex1",
+      "state_dim": 25,
+      "teleop": {
+        "binding_holds": {
+          "DISCARD_EPISODE": 1000
+        },
+        "bindings": {
+          "BOTH_PALMS_STOP": "button:left_a",
+          "DISCARD_EPISODE": "button:right_b",
+          "RECORD_TOGGLE": "button:right_a"
+        },
+        "button_timing": {
+          "debounce_ms": 50,
+          "short_max_ms": 800
+        },
+        "clutch": "controller_grip",
+        "display": "triple_view",
+        "gripper_joints": {
+          "left": {
+            "closed": 1.0,
+            "joint": "left_dex1_gripper",
+            "open": 0.0
+          },
+          "right": {
+            "closed": 1.0,
+            "joint": "right_dex1_gripper",
+            "open": 0.0
+          }
+        },
+        "mock_joints": [
+          "left_shoulder_pitch",
+          "right_shoulder_pitch"
+        ],
+        "retargeter": "g1_wrist",
+        "workspace_box": [
+          [
+            -0.09,
+            0.34
+          ],
+          [
+            -0.4,
+            0.4
+          ],
+          [
+            0.0,
+            0.45
+          ]
+        ],
+        "xr_input": "controllers"
+      },
+      "units": [
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "normalized",
+        "normalized"
+      ]
+    },
+    "unitree_g1_23dof_dex1_real": {
+      "action_dim": 25,
+      "action_lower": [
+        -2.53,
+        -0.52,
+        -2.76,
+        -0.09,
+        -0.87,
+        -0.26,
+        -2.53,
+        -2.97,
+        -2.76,
+        -0.09,
+        -0.87,
+        -0.26,
+        -2.62,
+        -3.09,
+        -1.59,
+        -2.62,
+        -1.04,
+        -1.97,
+        -3.09,
+        -2.25,
+        -2.62,
+        -1.04,
+        -1.97,
+        0,
+        0
+      ],
+      "action_upper": [
+        2.87,
+        2.97,
+        2.76,
+        2.88,
+        0.52,
+        0.26,
+        2.87,
+        0.52,
+        2.76,
+        2.88,
+        0.52,
+        0.26,
+        2.62,
+        2.67,
+        2.25,
+        2.62,
+        2.09,
+        1.97,
+        2.67,
+        1.59,
+        2.62,
+        2.09,
+        1.97,
+        1,
+        1
+      ],
+      "control_groups": [
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "left_leg",
+          "slice": [
+            0,
+            6
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "right_leg",
+          "slice": [
+            6,
+            12
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "waist",
+          "slice": [
+            12,
+            13
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "left_arm",
+          "slice": [
+            13,
+            18
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "right_arm",
+          "slice": [
+            18,
+            23
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "grippers",
+          "slice": [
+            23,
+            25
+          ]
+        }
+      ],
+      "control_mode": "joint_position",
+      "control_topic": "action_joint",
+      "description": "Unitree G1 23-DoF + 2x Dex1-1 grippers, 25-D joint-position vector (matches recorder contract 2)",
+      "driver": {
+        "fsm_allowlist": [],
+        "max_delta_rad": 0.08,
+        "release_stop": {
+          "decel_rad_s2": 40.0,
+          "gap_ms": 60,
+          "reengage_rad": 0.1,
+          "return_max_ms": 20.0
+        }
+      },
+      "gate": {
+        "action_timeout_ms": 100,
+        "allow_mock_source": false,
+        "allowed_sources": {
+          "hardware": [
+            {
+              "id": "televuer",
+              "kind": "televuer"
+            }
+          ]
+        },
+        "approach_tolerance": 0.1,
+        "approach_velocity": [
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.5,
+          0.5
+        ],
+        "device_binding": true,
+        "mode_port": true,
+        "teleop_modes": [
+          "arm_sdk"
+        ],
+        "verb_aliases": {
+          "vendor.unitree.g1.loco.stand_up": "robot.reset",
+          "vendor.unitree.g1.teleop.disable": "robot.teleop.disable",
+          "vendor.unitree.g1.teleop.enable": "robot.teleop.enable"
+        }
+      },
+      "hardware_notes": "真机 G1 + PICO 4 手柄采集。左 X 为停止；右 A 短按为录制切换；右 B 长按 1 s 为丢弃（仅审核状态）；扳机控制夹爪（按到底为合上）；Grip 为离合。需要吊架和安全员；需要部署绑定文件（~/.config/dorobot/robot_binding.json）。",
+      "joint_names": [
+        "left_hip_pitch",
+        "left_hip_roll",
+        "left_hip_yaw",
+        "left_knee",
+        "left_ankle_pitch",
+        "left_ankle_roll",
+        "right_hip_pitch",
+        "right_hip_roll",
+        "right_hip_yaw",
+        "right_knee",
+        "right_ankle_pitch",
+        "right_ankle_roll",
+        "waist_yaw",
+        "left_shoulder_pitch",
+        "left_shoulder_roll",
+        "left_shoulder_yaw",
+        "left_elbow",
+        "left_wrist_roll",
+        "right_shoulder_pitch",
+        "right_shoulder_roll",
+        "right_shoulder_yaw",
+        "right_elbow",
+        "right_wrist_roll",
+        "left_dex1_gripper",
+        "right_dex1_gripper"
+      ],
+      "max_delta_per_step": [
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08
+      ],
+      "recording": {
+        "anchor_camera": "head_rgb",
+        "cameras": [
+          "head_rgb",
+          "left_wrist_rgb",
+          "right_wrist_rgb"
+        ],
+        "controlled_joints": [
+          "waist_yaw",
+          "left_shoulder_pitch",
+          "left_shoulder_roll",
+          "left_shoulder_yaw",
+          "left_elbow",
+          "left_wrist_roll",
+          "right_shoulder_pitch",
+          "right_shoulder_roll",
+          "right_shoulder_yaw",
+          "right_elbow",
+          "right_wrist_roll",
+          "left_dex1_gripper",
+          "right_dex1_gripper"
+        ],
+        "fps": 30
+      },
+      "required_cameras": [
+        "head_rgb",
+        "left_wrist_rgb",
+        "right_wrist_rgb"
+      ],
+      "robot_type": "unitree_g1_23dof_dex1",
+      "state_dim": 25,
+      "teleop": {
+        "binding_holds": {
+          "DISCARD_EPISODE": 1000
+        },
+        "bindings": {
+          "BOTH_PALMS_STOP": "button:left_a",
+          "DISCARD_EPISODE": "button:right_b",
+          "RECORD_TOGGLE": "button:right_a"
+        },
+        "button_timing": {
+          "debounce_ms": 50,
+          "short_max_ms": 800
+        },
+        "clutch": "controller_grip",
+        "display": "triple_view",
+        "gripper_joints": {
+          "left": {
+            "closed": 1.0,
+            "joint": "left_dex1_gripper",
+            "open": 0.0
+          },
+          "right": {
+            "closed": 1.0,
+            "joint": "right_dex1_gripper",
+            "open": 0.0
+          }
+        },
+        "mock_joints": [
+          "left_shoulder_pitch",
+          "right_shoulder_pitch"
+        ],
+        "retargeter": "g1_wrist",
+        "workspace_box": [
+          [
+            -0.09,
+            0.34
+          ],
+          [
+            -0.4,
+            0.4
+          ],
+          [
+            0.0,
+            0.45
+          ]
+        ],
+        "xr_input": "controllers"
+      },
+      "units": [
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "normalized",
+        "normalized"
+      ]
+    },
+    "unitree_g1_23dof_dex1_real_bringup": {
+      "action_dim": 25,
+      "action_lower": [
+        -2.53,
+        -0.52,
+        -2.76,
+        -0.09,
+        -0.87,
+        -0.26,
+        -2.53,
+        -2.97,
+        -2.76,
+        -0.09,
+        -0.87,
+        -0.26,
+        -2.62,
+        -3.09,
+        -1.59,
+        -2.62,
+        -1.04,
+        -1.97,
+        -3.09,
+        -2.25,
+        -2.62,
+        -1.04,
+        -1.97,
+        0,
+        0
+      ],
+      "action_upper": [
+        2.87,
+        2.97,
+        2.76,
+        2.88,
+        0.52,
+        0.26,
+        2.87,
+        0.52,
+        2.76,
+        2.88,
+        0.52,
+        0.26,
+        2.62,
+        2.67,
+        2.25,
+        2.62,
+        2.09,
+        1.97,
+        2.67,
+        1.59,
+        2.62,
+        2.09,
+        1.97,
+        1,
+        1
+      ],
+      "control_groups": [
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "left_leg",
+          "slice": [
+            0,
+            6
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "right_leg",
+          "slice": [
+            6,
+            12
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "waist",
+          "slice": [
+            12,
+            13
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "left_arm",
+          "slice": [
+            13,
+            18
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "right_arm",
+          "slice": [
+            18,
+            23
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "grippers",
+          "slice": [
+            23,
+            25
+          ]
+        }
+      ],
+      "control_mode": "joint_position",
+      "control_topic": "action_joint",
+      "description": "Unitree G1 23-DoF + 2x Dex1-1 grippers, 25-D joint-position vector (matches recorder contract 2)",
+      "driver": {
+        "fsm_allowlist": [],
+        "max_delta_rad": 0.02,
+        "release_stop": {
+          "decel_rad_s2": 40.0,
+          "gap_ms": 60,
+          "reengage_rad": 0.1,
+          "return_max_ms": 20.0
+        }
+      },
+      "gate": {
+        "action_timeout_ms": 100,
+        "allow_mock_source": false,
+        "allowed_sources": {
+          "hardware": [
+            {
+              "id": "televuer",
+              "kind": "televuer"
+            }
+          ]
+        },
+        "approach_tolerance": 0.1,
+        "approach_velocity": [
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.5,
+          0.5
+        ],
+        "device_binding": true,
+        "mode_port": true,
+        "teleop_modes": [
+          "arm_sdk"
+        ],
+        "verb_aliases": {
+          "vendor.unitree.g1.loco.stand_up": "robot.reset",
+          "vendor.unitree.g1.teleop.disable": "robot.teleop.disable",
+          "vendor.unitree.g1.teleop.enable": "robot.teleop.enable"
+        }
+      },
+      "hardware_notes": "真机 G1 + PICO 4 手柄采集。左 X 为停止；右 A 短按为录制切换；右 B 长按 1 s 为丢弃（仅审核状态）；扳机控制夹爪（按到底为合上）；Grip 为离合。需要吊架和安全员；需要部署绑定文件（~/.config/dorobot/robot_binding.json）。",
+      "joint_names": [
+        "left_hip_pitch",
+        "left_hip_roll",
+        "left_hip_yaw",
+        "left_knee",
+        "left_ankle_pitch",
+        "left_ankle_roll",
+        "right_hip_pitch",
+        "right_hip_roll",
+        "right_hip_yaw",
+        "right_knee",
+        "right_ankle_pitch",
+        "right_ankle_roll",
+        "waist_yaw",
+        "left_shoulder_pitch",
+        "left_shoulder_roll",
+        "left_shoulder_yaw",
+        "left_elbow",
+        "left_wrist_roll",
+        "right_shoulder_pitch",
+        "right_shoulder_roll",
+        "right_shoulder_yaw",
+        "right_elbow",
+        "right_wrist_roll",
+        "left_dex1_gripper",
+        "right_dex1_gripper"
+      ],
+      "max_delta_per_step": [
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02
+      ],
+      "recording": {
+        "anchor_camera": "head_rgb",
+        "cameras": [
+          "head_rgb",
+          "left_wrist_rgb",
+          "right_wrist_rgb"
+        ],
+        "controlled_joints": [
+          "waist_yaw",
+          "left_shoulder_pitch",
+          "left_shoulder_roll",
+          "left_shoulder_yaw",
+          "left_elbow",
+          "left_wrist_roll",
+          "right_shoulder_pitch",
+          "right_shoulder_roll",
+          "right_shoulder_yaw",
+          "right_elbow",
+          "right_wrist_roll",
+          "left_dex1_gripper",
+          "right_dex1_gripper"
+        ],
+        "fps": 30
+      },
+      "required_cameras": [
+        "head_rgb",
+        "left_wrist_rgb",
+        "right_wrist_rgb"
+      ],
+      "robot_type": "unitree_g1_23dof_dex1",
+      "state_dim": 25,
+      "teleop": {
+        "binding_holds": {
+          "DISCARD_EPISODE": 1000
+        },
+        "bindings": {
+          "BOTH_PALMS_STOP": "button:left_a",
+          "DISCARD_EPISODE": "button:right_b",
+          "RECORD_TOGGLE": "button:right_a"
+        },
+        "button_timing": {
+          "debounce_ms": 50,
+          "short_max_ms": 800
+        },
+        "clutch": "controller_grip",
+        "display": "pass_through",
+        "gripper_joints": {
+          "left": {
+            "closed": 1.0,
+            "joint": "left_dex1_gripper",
+            "open": 0.0
+          },
+          "right": {
+            "closed": 1.0,
+            "joint": "right_dex1_gripper",
+            "open": 0.0
+          }
+        },
+        "mock_joints": [
+          "left_shoulder_pitch",
+          "right_shoulder_pitch"
+        ],
+        "retargeter": "g1_wrist",
+        "workspace_box": [
+          [
+            0.05,
+            0.25
+          ],
+          [
+            -0.25,
+            0.25
+          ],
+          [
+            0.05,
+            0.35
+          ]
+        ],
+        "xr_input": "controllers"
+      },
+      "units": [
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "normalized",
+        "normalized"
+      ]
+    },
+    "unitree_g1_23dof_dex1_real_r0": {
+      "action_dim": 25,
+      "action_lower": [
+        -2.53,
+        -0.52,
+        -2.76,
+        -0.09,
+        -0.87,
+        -0.26,
+        -2.53,
+        -2.97,
+        -2.76,
+        -0.09,
+        -0.87,
+        -0.26,
+        -2.62,
+        -3.09,
+        -1.59,
+        -2.62,
+        -1.04,
+        -1.97,
+        -3.09,
+        -2.25,
+        -2.62,
+        -1.04,
+        -1.97,
+        0,
+        0
+      ],
+      "action_upper": [
+        2.87,
+        2.97,
+        2.76,
+        2.88,
+        0.52,
+        0.26,
+        2.87,
+        0.52,
+        2.76,
+        2.88,
+        0.52,
+        0.26,
+        2.62,
+        2.67,
+        2.25,
+        2.62,
+        2.09,
+        1.97,
+        2.67,
+        1.59,
+        2.62,
+        2.09,
+        1.97,
+        1,
+        1
+      ],
+      "control_groups": [
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "left_leg",
+          "slice": [
+            0,
+            6
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "right_leg",
+          "slice": [
+            6,
+            12
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "waist",
+          "slice": [
+            12,
+            13
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "left_arm",
+          "slice": [
+            13,
+            18
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "right_arm",
+          "slice": [
+            18,
+            23
+          ]
+        },
+        {
+          "control_mode": "joint_position",
+          "control_topic": "action_joint",
+          "name": "grippers",
+          "slice": [
+            23,
+            25
+          ]
+        }
+      ],
+      "control_mode": "joint_position",
+      "control_topic": "action_joint",
+      "description": "Unitree G1 23-DoF + 2x Dex1-1 grippers, 25-D joint-position vector (matches recorder contract 2)",
+      "driver": {
+        "fsm_allowlist": [],
+        "max_delta_rad": 0.08,
+        "release_stop": {
+          "decel_rad_s2": 40.0,
+          "gap_ms": 60,
+          "reengage_rad": 0.1,
+          "return_max_ms": 20.0
+        }
+      },
+      "gate": {
+        "action_timeout_ms": 100,
+        "allow_mock_source": false,
+        "allowed_sources": {
+          "fake": [
+            {
+              "id": "mock",
+              "kind": "mock"
+            },
+            {
+              "id": "televuer",
+              "kind": "televuer"
+            },
+            {
+              "id": "recorded",
+              "kind": "recorded"
+            }
+          ]
+        },
+        "approach_tolerance": 0.1,
+        "approach_velocity": [
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.5,
+          0.5
+        ],
+        "device_binding": true,
+        "mode_port": true,
+        "teleop_modes": [
+          "arm_sdk"
+        ],
+        "verb_aliases": {
+          "vendor.unitree.g1.loco.stand_up": "robot.reset",
+          "vendor.unitree.g1.teleop.disable": "robot.teleop.disable",
+          "vendor.unitree.g1.teleop.enable": "robot.teleop.enable"
+        }
+      },
+      "hardware_notes": "R0 配置：仅限假硬件（fake 后端），不接受 hardware 后端。 真机 G1 + PICO 4 手柄采集。左 X 为停止；右 A 短按为录制切换；右 B 长按 1 s 为丢弃（仅审核状态）；扳机控制夹爪（按到底为合上）；Grip 为离合。需要吊架和安全员；需要部署绑定文件（~/.config/dorobot/robot_binding.json）。",
+      "joint_names": [
+        "left_hip_pitch",
+        "left_hip_roll",
+        "left_hip_yaw",
+        "left_knee",
+        "left_ankle_pitch",
+        "left_ankle_roll",
+        "right_hip_pitch",
+        "right_hip_roll",
+        "right_hip_yaw",
+        "right_knee",
+        "right_ankle_pitch",
+        "right_ankle_roll",
+        "waist_yaw",
+        "left_shoulder_pitch",
+        "left_shoulder_roll",
+        "left_shoulder_yaw",
+        "left_elbow",
+        "left_wrist_roll",
+        "right_shoulder_pitch",
+        "right_shoulder_roll",
+        "right_shoulder_yaw",
+        "right_elbow",
+        "right_wrist_roll",
+        "left_dex1_gripper",
+        "right_dex1_gripper"
+      ],
+      "max_delta_per_step": [
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08
+      ],
+      "recording": {
+        "anchor_camera": "head_rgb",
+        "cameras": [
+          "head_rgb",
+          "left_wrist_rgb",
+          "right_wrist_rgb"
+        ],
+        "controlled_joints": [
+          "waist_yaw",
+          "left_shoulder_pitch",
+          "left_shoulder_roll",
+          "left_shoulder_yaw",
+          "left_elbow",
+          "left_wrist_roll",
+          "right_shoulder_pitch",
+          "right_shoulder_roll",
+          "right_shoulder_yaw",
+          "right_elbow",
+          "right_wrist_roll",
+          "left_dex1_gripper",
+          "right_dex1_gripper"
+        ],
+        "fps": 30
+      },
+      "required_cameras": [
+        "head_rgb",
+        "left_wrist_rgb",
+        "right_wrist_rgb"
+      ],
+      "robot_type": "unitree_g1_23dof_dex1",
+      "state_dim": 25,
+      "teleop": {
+        "binding_holds": {
+          "DISCARD_EPISODE": 1000
+        },
+        "bindings": {
+          "BOTH_PALMS_STOP": "button:left_a",
+          "DISCARD_EPISODE": "button:right_b",
+          "RECORD_TOGGLE": "button:right_a"
+        },
+        "button_timing": {
+          "debounce_ms": 50,
+          "short_max_ms": 800
+        },
+        "clutch": "controller_grip",
+        "display": "triple_view",
+        "gripper_joints": {
+          "left": {
+            "closed": 1.0,
+            "joint": "left_dex1_gripper",
+            "open": 0.0
+          },
+          "right": {
+            "closed": 1.0,
+            "joint": "right_dex1_gripper",
+            "open": 0.0
+          }
+        },
+        "mock_joints": [
+          "left_shoulder_pitch",
+          "right_shoulder_pitch"
+        ],
+        "retargeter": "g1_wrist",
+        "workspace_box": [
+          [
+            -0.09,
+            0.34
+          ],
+          [
+            -0.4,
+            0.4
+          ],
+          [
+            0.0,
+            0.45
+          ]
+        ],
+        "xr_input": "controllers"
+      },
+      "units": [
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "normalized",
+        "normalized"
+      ]
+    }
+  }
+}

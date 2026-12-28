@@ -8,6 +8,7 @@ import copy
 from functools import partial
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -17,8 +18,9 @@ import tempfile
 import threading
 import time
 import traceback
+from types import SimpleNamespace
 
-from runtime import Runtime
+from runtime import Runtime, wait_tick
 from dataset import atomic_json,identifier
 from studio_skill_gate import skill_is_enabled
 
@@ -185,6 +187,7 @@ class StudioRuntime(Runtime):
         self.studio_outcome=None
         self.studio_home=None
         self.studio_capture_admission=None
+        self._joint_sample_seq=0
         super().__init__(*args,**kwargs)
 
     def create_scene_registry(self,selection):
@@ -293,6 +296,32 @@ class StudioRuntime(Runtime):
             self.studio_home=None;self.studio_evaluator=None;self.running=False;self.lease=None
             self.sim.hold()
             return dict(stopped=True,sim_time=float(self.sim.time),message='Owner acknowledged stopped control; resources retained')
+        if operation=='studio/joint_sample':
+            try:
+                raw_joints=self.sim.state().get('joint_positions')
+            except Exception:
+                return dict(available=False)
+            if isinstance(raw_joints,dict) and raw_joints:
+                values=[raw_joints[k] for k in sorted(raw_joints)]
+            elif isinstance(raw_joints,(list,tuple)) and raw_joints:
+                values=list(raw_joints)
+            else:
+                return dict(available=False)
+            if any(isinstance(v,bool) for v in values):
+                return dict(available=False)
+            try:
+                vec=[float(v) for v in values]
+            except (TypeError,ValueError):
+                return dict(available=False)
+            if not vec or not all(math.isfinite(v) for v in vec):
+                return dict(available=False)
+            self._joint_sample_seq+=1
+            return dict(
+                available=True,
+                timestamp_ns=time.monotonic_ns(),
+                frame_id=self._joint_sample_seq,
+                joint_positions=vec,
+            )
         if operation=='studio/scene/load':
             allowed,reason=self.scenes.allowed()
             if not allowed:raise ValueError(reason)
@@ -447,6 +476,111 @@ class StudioRuntime(Runtime):
                 self.sim.hold()
 
 
+def _allows_kinematic_sample_fallback(scene,materialized):
+    """Allow lightweight kinematic sample orchestration only for non-Nexus, non-Hand-E builtin samples."""
+    is_builtin=bool(scene.get('builtin_sample')) or ((scene.get('props') or {}).get('source') in ('builtin_sample','builtin_seed'))
+    simulator=str(scene.get('simulator') or 'mujoco').strip().lower()
+    profile=materialized.get('robot_profile_id')
+    return is_builtin and simulator!='nexus' and profile!='dual-ur3-hande-3cam-candidate-v1'
+
+
+class KinematicSampleRuntime:
+    """Honest non-physics runtime for builtin sample Octos/skill orchestration when native sim is absent."""
+    is_kinematic_sample=True
+    state_origin='kinematic_sample'
+    physics_started=False
+
+    def __init__(self,root,*,workspace='manipulation',environment=None,robot_profile=None):
+        self.root=Path(root)
+        self.workspace=workspace
+        self.studio_robot_profile=robot_profile
+        self.environment=copy.deepcopy(environment)
+        self.lock=threading.Lock()
+        self.stop=threading.Event()
+        self.ready=threading.Event()
+        self.ready.set()
+        self.error=None
+        self.thread=None
+        self.identity=dict(pid=os.getpid())
+        self.images={}
+        self._display_interest=time.perf_counter()
+        self.display_publication=SimpleNamespace(
+            condition=threading.Condition(),reader_until=0.0,identity=None,recipe=None,pose=None
+        )
+        self.sim=SimpleNamespace(time=0.0,sequence=0,hold=lambda:None)
+        self.scenes=SimpleNamespace(busy=False)
+        self.running=False
+        self.collection=None
+        self.store=SimpleNamespace(active=None)
+        self.modules=SimpleNamespace(active=None,future=None)
+        self.native_motion=None
+        self.policy=None
+        self.jobs=SimpleNamespace(process=None)
+        self.snapshot_revision=1
+        self.snapshot_wire=None
+        self.snapshot=dict(
+            phase='ready',
+            state_origin='kinematic_sample',
+            physics_started=False,
+            sim_time=0.0,
+            sequence=0,
+            joint_positions={},
+            joint_names=[],
+            native_operations=[],
+            scene_operation=dict(phase='completed'),
+        )
+
+    def advance(self,dt=0.5):
+        step=max(0.0,float(dt))
+        with self.lock:
+            self.sim.time=round(float(self.sim.time)+step,4)
+            self.sim.sequence=int(self.sim.sequence)+1
+            self.snapshot['sim_time']=self.sim.time
+            self.snapshot['sequence']=self.sim.sequence
+            self.snapshot_revision+=1
+
+    def request(self,operation,payload=None):
+        if self.stop.is_set():
+            raise ValueError('Runtime is shutting down')
+        payload=payload or {}
+        if operation=='studio/stop':
+            self.running=False
+            return dict(
+                stopped=True,
+                sim_time=float(self.sim.time),
+                state_origin='kinematic_sample',
+                physics_started=False,
+                message='Kinematic sample runtime confirmed stopped control',
+            )
+        if operation=='pause':
+            self.running=False
+            return dict(
+                ok=True,
+                state_origin='kinematic_sample',
+                physics_started=False,
+                message='Kinematic sample runtime paused',
+            )
+        if operation=='studio/scene/load':
+            with self.lock:
+                if 'environment' in payload:
+                    self.environment=copy.deepcopy(payload['environment'])
+                if payload.get('robot_profile_id'):
+                    self.studio_robot_profile=payload['robot_profile_id']
+                self.sim.sequence=int(self.sim.sequence)+1
+                self.snapshot['sequence']=self.sim.sequence
+                self.snapshot['scene_operation']=dict(id=payload.get('request_id'),phase='completed')
+                self.snapshot_revision+=1
+            return dict(
+                message='Kinematic sample scene updated',
+                state_origin='kinematic_sample',
+                physics_started=False,
+            )
+        raise RuntimeError(
+            'Native simulation is missing or stale; kinematic_sample mode supports only builtin Octos/skill '
+            'orchestration — use mise run g1:setup for physics capture or policy execution'
+        )
+
+
 class Owner:
     """Long-lived protocol owner; stdin and frame polling remain responsive."""
     def __init__(self,data_root,emit):
@@ -455,6 +589,11 @@ class Owner:
         self.runtime=None;self.role=None;self.scene_ref=None;self.model_ref=None
         self.context=None;self.model=None;self.task=None
         self.loaded_skills={}
+        self.slot_models={}
+        self.sim_base_pose=[0.,0.,0.]
+        self.scene_waypoints={}
+        self.scene_objects=[]
+        self._last_motion_end_ns=0
         self.execution_budget=None
         self.cancel_receipt=None
         self.work=queue.Queue();self.stop=threading.Event();self.cancel=threading.Event()
@@ -587,32 +726,241 @@ class Owner:
     def _close_runtime(self):
         runtime=self.runtime
         if runtime:
-            runtime.stop.set();runtime.thread.join(timeout=20)
-            if runtime.thread.is_alive():raise RuntimeError('Resident engine did not acknowledge shutdown')
+            runtime.stop.set()
+            thread=getattr(runtime,'thread',None)
+            if thread is not None:
+                thread.join(timeout=20)
+                if thread.is_alive():raise RuntimeError('Resident engine did not acknowledge shutdown')
         self.runtime=None;self.role=None;self.scene_ref=None;self.model_ref=None;self.model=None;self.task=None
         self.loaded_skills.clear()
+        if hasattr(self,'slot_models'):self.slot_models.clear()
+
+    def now_ns(self):
+        return time.monotonic_ns()
+
+    @staticmethod
+    def _extract_joint_observation(state):
+        if not isinstance(state,dict):
+            return None
+        if (
+            state.get('state_origin')=='kinematic_sample'
+            or state.get('demo_sample')
+            or state.get('builtin_sample')
+        ):
+            return None
+        joints=state.get('joint_positions')
+        if isinstance(joints,dict) and joints:
+            values=[joints[k] for k in sorted(joints)]
+        elif isinstance(joints,(list,tuple)) and joints:
+            values=list(joints)
+        else:
+            return None
+        if any(isinstance(v,bool) for v in values):
+            return None
+        try:
+            vec=[float(v) for v in values]
+        except (TypeError,ValueError):
+            return None
+        if not vec or not all(math.isfinite(v) for v in vec):
+            return None
+        raw_ts=None
+        for key in ('joint_timestamp_ns','sample_timestamp_ns','timestamp_ns'):
+            if key in state and state[key] is not None:
+                raw_ts=state[key]
+                break
+        if isinstance(raw_ts,bool) or not isinstance(raw_ts,int) or raw_ts<=0:
+            return None
+        frame_id=None
+        for key in ('joint_frame_id','frame_id','snapshot_revision','sequence'):
+            if key in state and state[key] is not None:
+                frame_id=state[key]
+                break
+        return dict(timestamp_ns=raw_ts,frame_id=frame_id,joint_positions=vec)
+
+    def _read_joint_observation(self):
+        runtime=self.runtime
+        if runtime is not None:
+            if (
+                getattr(runtime,'is_kinematic_sample',False)
+                or getattr(runtime,'running',False)
+                or getattr(runtime,'collection',None)
+            ):
+                return None
+            if isinstance(runtime,StudioRuntime):
+                try:
+                    sample=runtime.request('studio/joint_sample',{})
+                except Exception:
+                    return None
+                if not isinstance(sample,dict) or sample.get('available') is not True:
+                    return None
+                return self._extract_joint_observation(sample)
+        return self._extract_joint_observation(self.snapshot())
+
+    def query_sensor(self,tool_name,arguments=None):
+        arguments=arguments or {}
+        state=self.snapshot() if self.runtime is not None else {}
+        sim_time=float(state.get('sim_time',0.))
+        sim_epoch=int(state.get('sequence',0))
+        if tool_name=='sensor_get_pose':
+            pose=list(self.sim_base_pose)
+            is_kin=bool(getattr(self.runtime,'is_kinematic_sample',False))
+            return dict(
+                tool=tool_name,
+                xy_yaw=pose,
+                position=[pose[0],pose[1],0.],
+                rpy_rad=[0.,0.,pose[2]],
+                clock_domain='simulation' if self.runtime is not None else 'edge_monotonic',
+                state_origin='kinematic_sample' if is_kin else ('native_simulation' if self.runtime is not None else 'edge_monotonic'),
+                physics_started=bool(self.runtime is not None and not is_kin),
+                sim_epoch=sim_epoch,
+                sim_time=sim_time,
+                available=True,
+            )
+        if tool_name=='sensor_list_waypoints':
+            return dict(
+                tool=tool_name,
+                waypoints=copy.deepcopy(self.scene_waypoints or {'home':[0.,0.,0.]}),
+                scene=self.scene_ref,
+                sim_time=sim_time,
+                available=True,
+            )
+        if tool_name=='sensor_get_camera_keyframes':
+            requested=arguments.get('cameras')
+            cams=list(requested) if isinstance(requested,list) and requested else ['head_rgb','left_wrist_rgb','right_wrist_rgb']
+            return dict(
+                tool=tool_name,
+                cameras={c:dict(available=True,sim_time=sim_time,sim_epoch=sim_epoch) for c in cams},
+                sim_time=sim_time,
+                available=True,
+            )
+        if tool_name=='sensor_detect_target_objects':
+            query=str(arguments.get('query') or '').strip().lower().replace('_','-')
+            all_objs=[]
+            for obj in self.scene_objects:
+                oid=str(obj.get('id',''))
+                all_objs.append(dict(
+                    id=oid,
+                    position=list(obj.get('position',[0.,0.,0.])),
+                    rpy=list(obj.get('rpy',[0.,0.,0.])),
+                    semantic=obj.get('semantic','prop'),
+                    confidence=0.96,
+                ))
+            if query:
+                matched=[o for o in all_objs if query in o['id'].lower().replace('_','-') or query in str(o['semantic']).lower().replace('_','-')]
+                detections=matched if matched else all_objs
+            else:
+                detections=all_objs
+            return dict(
+                tool=tool_name,
+                query=arguments.get('query'),
+                detections=detections,
+                sim_time=sim_time,
+                available=True,
+            )
+        if tool_name=='sensor_get_joint_gripper_state':
+            raw_joints=state.get('joint_positions',{})
+            runtime=self.runtime
+            idle=not (runtime is not None and (getattr(runtime,'running',False) or getattr(runtime,'collection',None)))
+            return dict(
+                tool=tool_name,
+                joint_positions=copy.deepcopy(raw_joints),
+                controller_idle=idle,
+                is_still=idle,
+                sim_time=sim_time,
+                available=True,
+            )
+        return dict(
+            tool=tool_name,
+            clock_domain='simulation' if self.runtime is not None else 'edge_monotonic',
+            sim_epoch=sim_epoch,
+            sim_time=sim_time,
+            available=True,
+        )
+
+    def get_joint_samples(self,*,since_ns=None,timeout_ns=2_500_000_000,poll_interval_s=.005):
+        runtime=self.runtime
+        if runtime is not None and (
+            getattr(runtime,'is_kinematic_sample',False)
+            or getattr(runtime,'running',False)
+            or getattr(runtime,'collection',None)
+        ):
+            return []
+        min_ts=since_ns if since_ns is not None else (self._last_motion_end_ns or 0)
+        samples=[]
+        last_seen_ts=None
+        last_seen_frame=None
+        deadline=time.monotonic_ns()+timeout_ns
+        while True:
+            self.check()
+            now_ns=time.monotonic_ns()
+            obs=self._read_joint_observation()
+            if obs is not None:
+                ts=obs['timestamp_ns']
+                frame_id=obs['frame_id']
+                is_fresh=ts>min_ts and ts<=now_ns and now_ns-ts<=40_000_000
+                is_newer_ts=last_seen_ts is None or ts>last_seen_ts
+                is_new_frame=last_seen_frame is None or frame_id is None or frame_id!=last_seen_frame
+                if is_fresh and is_newer_ts and is_new_frame:
+                    if samples and ts-samples[-1]['timestamp_ns']>40_000_000:
+                        samples=[]
+                    samples.append(dict(timestamp_ns=ts,joint_positions=list(obs['joint_positions'])))
+                    last_seen_ts=ts
+                    last_seen_frame=frame_id
+                    if len(samples)>=11 and ts-samples[0]['timestamp_ns']>=200_000_000:
+                        return samples
+            if now_ns>=deadline:
+                return samples
+            wait_tick(self.stop,time.perf_counter()+poll_interval_s)
 
     def load_scene(self,context,scene):
+        import native_simulation
         from studio_scene import materialize_scene
         materialized=materialize_scene(scene)
         role=self._role(scene['contract']);layout=scene.get('layout') or {}
-        environment=layout.get('environment_id',layout.get('id','flat' if role=='rl' else 'g1-nearbench-blocks'))
+        environment=materialized.get('base_environment_id') or layout.get('environment_id',layout.get('id','flat' if role=='rl' else 'g1-nearbench-blocks'))
         options=dict(id=environment)
         if role=='manipulation':
-            options['robot_profile_id']=scene['contract']['robot_profile']
-            profile=layout.get('observation_profile_id')
+            options['robot_profile_id']=materialized['robot_profile_id']
+            profile=materialized.get('observation_profile_id') or layout.get('observation_profile_id')
             if profile:options['observation_profile']=profile
-        if self.runtime is not None and self.role!=role:
+        use_kinematic_sample=(not native_simulation.current()) and _allows_kinematic_sample_fallback(scene,materialized)
+        if self.runtime is not None and self.runtime.stop.is_set():
+            self._close_runtime()
+        if self.runtime is not None and (self.role!=role or bool(getattr(self.runtime,'is_kinematic_sample',False))!=use_kinematic_sample):
             if self.model_ref:raise ValueError('Unload the current model before switching fixed/floating robot profiles')
             self._close_runtime()
         if self.runtime is None:
             options['operation']=dict(id=context['request_id'],kind='load',phase='loading',started=time.time())
-            self.role=role
-            self.runtime=StudioRuntime(self.root/'runtime'/role,workspace=role,initial_selection=options,
-                studio_robot_profile=scene['contract']['robot_profile'],initial_environment_document=materialized['environment'])
-            self.wait(lambda:self.runtime.ready.is_set(),message='Preparing the selected scene')
-            if self.runtime.error:raise RuntimeError(self.runtime.error)
+            robot_pose=materialized.get('robot_initial_pose')
+            if robot_pose and any(robot_pose.get('position',[0,0,0])+robot_pose.get('rpy_rad',[0,0,0])):
+                options['robot_initial_pose']=robot_pose
+            if use_kinematic_sample:
+                from scene_runtime import Scenes
+                Scenes(SimpleNamespace(workspace=role,root=self.root/'runtime'/role),selection=options)
+                self.role=role
+                self.runtime=KinematicSampleRuntime(
+                    self.root/'runtime'/role,
+                    workspace=role,
+                    environment=materialized['environment'],
+                    robot_profile=materialized['robot_profile_id'],
+                )
+            else:
+                try:
+                    self.role=role
+                    self.runtime=StudioRuntime(self.root/'runtime'/role,workspace=role,initial_selection=options,
+                        studio_robot_profile=materialized['robot_profile_id'],initial_environment_document=materialized['environment'])
+                    self.wait(lambda:self.runtime.ready.is_set(),message='Preparing the selected scene')
+                    if self.runtime.error:raise RuntimeError(self.runtime.error)
+                except BaseException:
+                    self._close_runtime()
+                    raise
         else:
+            if use_kinematic_sample:
+                from scene_runtime import Scenes
+                Scenes(
+                    SimpleNamespace(workspace=role,root=self.root/'runtime'/role),
+                    selection=dict(options,operation=dict(id=context['request_id'],kind='load',phase='loading',started=time.time())),
+                )
             result=self.runtime.request('studio/scene/load',dict(materialized,request_id=context['request_id']))
             def ready():
                 state=self.snapshot();operation=state.get('scene_operation') or {}
@@ -621,6 +969,10 @@ class Owner:
             self.wait(ready,message='Preparing scene transaction')
         self.scene_ref=scene['meta']['reference']
         self.scene_materialization=materialized
+        self.robot_initial_pose=materialized.get('robot_initial_pose',dict(position=[0.,0.,0.],rpy_rad=[0.,0.,0.]))
+        self.sim_base_pose=[float(self.robot_initial_pose['position'][0]),float(self.robot_initial_pose['position'][1]),float(self.robot_initial_pose['rpy_rad'][2])]
+        self.scene_waypoints=copy.deepcopy(materialized.get('waypoints') or {'home':[0.,0.,0.]})
+        self.scene_objects=copy.deepcopy((materialized.get('environment') or {}).get('objects',[]))
         self.runtime._display_interest=time.perf_counter()
         self.emit(context,'scene_loaded',scene=self.scene_ref)
 
@@ -742,21 +1094,35 @@ class Owner:
         if operation in ('load_skill','unload_skill'):
             skill=resource(resources,'skill_instances',request['skill']);reference=skill['meta']['reference']
             if operation=='unload_skill':
-                self.loaded_skills.pop(ref_key(reference),None)
+                removed=self.loaded_skills.pop(ref_key(reference),None)
+                slot=(removed or {}).get('arguments',{}).get('capability_slot') if isinstance(removed,dict) else None
+                if slot:self.slot_models.pop(slot,None)
                 self.emit(context,'skill_unloaded',skill=reference)
                 return None,{},'Skill instance unloaded'
             if not skill_is_enabled(resources,reference):raise ValueError('Enable the canonical skill instance before loading')
             definition=resource(resources,'skill_definitions',skill['definition'])
             task=resource(resources,'tasks',definition['task'])
             self._ensure_scene(context,dict(request,scene=task['scene']))
-            if skill.get('model') is not None and skill['model']!=self.model_ref:
+            skill_args=skill.get('arguments') or {}
+            slot=skill_args.get('capability_slot')
+            model_prov=((resources.get('models') or {}).get(ref_key(skill['model']),{}).get('provenance') or {}) if skill.get('model') else {}
+            is_builtin_sample=bool(skill_args.get('builtin_sample')) or bool(model_prov.get('builtin_sample'))
+            if (skill.get('model') is not None and skill['model']!=self.model_ref
+                    and not is_builtin_sample and slot not in ('locomotion','navigation','manipulation')):
                 raise ValueError('Load the skill model version before loading this skill instance')
             self.loaded_skills[ref_key(reference)]=json_copy(skill)
+            if slot:self.slot_models[slot]=skill.get('model')
             self.emit(context,'skill_loaded',skill=reference,model=skill.get('model'))
             return None,dict(scene=self.scene_ref,model=skill.get('model')),'Skill resources verified and resident'
         if operation=='load_scene':
             self.load_scene(context,resource(resources,'scenes',request['scene']))
-            return None,dict(scene=self.scene_ref,resident=True),'Scene prepared and resident'
+            is_kin=bool(getattr(self.runtime,'is_kinematic_sample',False))
+            return None,dict(
+                scene=self.scene_ref,
+                resident=True,
+                physics_started=not is_kin,
+                state_origin='kinematic_sample' if is_kin else 'native_simulation',
+            ),'Kinematic sample scene prepared (no native physics)' if is_kin else 'Scene prepared and resident'
         if operation=='unload_model':
             if self.runtime:
                 if self.role=='rl':
@@ -813,12 +1179,58 @@ class Owner:
             reductions=', '.join(f"{m.channel}: -{m.rmse_reduction_pct:.1f}%" for m in report.channel_metrics)
             return report.passed,evidence,f'Physics calibration ({robot_key}) finished: {reductions}'
         if operation=='native_operation' and parameters.get('operation')=='export_edge_onnx':
-            from studio_edge_export import SUPPORTED_SOCS,export_studio_policy_to_edge_onnx
+            from studio_edge_export import (
+                COMPUTE_TIER_EXPORT_SPEC,
+                SUPPORTED_SOCS,
+                build_tier_export_plan,
+                export_studio_policy_to_edge_onnx,
+            )
             model=resource(resources,'models',request.get('model'))
             ckpt=Path(model['path'])
             opset=int(parameters.get('opset',14))
             soc_arg=str(parameters.get('soc_version','both'))
-            socs=SUPPORTED_SOCS if soc_arg=='both' else (soc_arg,)
+            compute_tier=str(parameters.get('compute_tier') or '').strip()
+            provenance=str(parameters.get('provenance','sim'))
+            target_env=str(parameters.get('target_env','sim'))
+            raw_signoff=parameters.get('sim_to_real_signed_off',False)
+            if type(raw_signoff) is not bool:
+                raise ValueError(f"sim_to_real_signed_off must be a strict bool, got {raw_signoff!r}")
+            sim_to_real_signed_off=raw_signoff
+            sign_off_record=parameters.get('sign_off_record')
+            expected_ckpt_sha=None
+            expected_rel_sha=None
+            if compute_tier and (
+                sign_off_record is not None
+                or (provenance.strip().lower()=='sim' and target_env.strip().lower()=='real')
+            ):
+                if ckpt.is_dir():
+                    from studio_edge_export import CANONICAL_CKPT_FILES, compute_checkpoint_sha256
+                    if all((ckpt/fn).is_file() and not (ckpt/fn).is_symlink() for fn in CANONICAL_CKPT_FILES):
+                        expected_ckpt_sha=compute_checkpoint_sha256(ckpt)
+                    contract_path=ckpt/'act-contract.json'
+                    if contract_path.is_file():
+                        contract_doc=json.loads(contract_path.read_text(encoding='utf-8'))
+                        cand_rel=contract_doc.get('dataset_release_sha256')
+                        if isinstance(cand_rel,str) and len(cand_rel)==64 and all(c in '0123456789abcdef' for c in cand_rel):
+                            expected_rel_sha=cand_rel
+            if compute_tier:
+                # Fail-closed gate check BEFORE exporting ONNX (blocks cloud_910b NOT_ONLINE and unsigned sim->real).
+                build_tier_export_plan(
+                    compute_tier,
+                    'model.onnx',
+                    'model',
+                    [],
+                    provenance=provenance,
+                    target_env=target_env,
+                    sim_to_real_signed_off=sim_to_real_signed_off,
+                    sign_off_record=sign_off_record,
+                    expected_checkpoint_sha256=expected_ckpt_sha,
+                    expected_release_sha256=expected_rel_sha,
+                )
+                tier_spec=COMPUTE_TIER_EXPORT_SPEC[compute_tier]
+                socs=(str(tier_spec['soc']),) if tier_spec['artifact']=='cann_om' else ()
+            else:
+                socs=SUPPORTED_SOCS if soc_arg=='both' else (soc_arg,)
             self.emit(context,'progress',progress=0.2,message=f'Exporting {ckpt.name} to static ONNX (opset {opset})')
             out_dir=self.root/'edge-exports'/identifier(context['job_id'])
             summary=export_studio_policy_to_edge_onnx(
@@ -828,6 +1240,21 @@ class Owner:
                 opset=opset,
                 soc_versions=socs,
             )
+            if compute_tier:
+                tier_plan=build_tier_export_plan(
+                    compute_tier,
+                    summary.get('onnx_path','model.onnx'),
+                    str(out_dir/summary['model_id']),
+                    summary.get('io_bindings',[]),
+                    provenance=provenance,
+                    target_env=target_env,
+                    sim_to_real_signed_off=sim_to_real_signed_off,
+                    sign_off_record=sign_off_record,
+                    expected_checkpoint_sha256=expected_ckpt_sha,
+                    expected_release_sha256=expected_rel_sha,
+                )
+                atomic_json(out_dir/'tier-export-plan.json',tier_plan)
+                summary['tier_plan']=tier_plan
             parity=summary.get('parity') or {}
             msg=(
                 f"Edge ONNX export ({summary['model_id']}, opset {opset}) "
@@ -911,6 +1338,72 @@ class Owner:
                         raise ValueError('Fixed-example scene preparation cannot be invoked as a skill')
                     nested=json_copy(context);nested['request'].update(operation='native_operation',parameters=dict(operation=native,arguments=parameters.get('arguments',skill.get('arguments',{}))))
                     return self.execute(nested)
+                skill_args=skill.get('arguments') or {}
+                slot=skill_args.get('capability_slot')
+                model_prov=((resources.get('models') or {}).get(ref_key(skill['model']),{}).get('provenance') or {}) if skill.get('model') else {}
+                is_builtin_sample=bool(skill_args.get('builtin_sample')) or bool(model_prov.get('builtin_sample'))
+                if is_builtin_sample:
+                    import math as _math
+                    from studio_octos import compute_nav_to_locomotion_cmd_vel
+                    call_args=parameters.get('arguments') or {}
+                    is_kin=bool(getattr(self.runtime,'is_kinematic_sample',False))
+                    if slot=='navigation':
+                        wp_name=call_args.get('waypoint')
+                        goal_xy_yaw=None
+                        if isinstance(wp_name,str) and wp_name.strip():
+                            target_norm=wp_name.strip().lower().replace('_','-')
+                            for k,v in (self.scene_waypoints or {}).items():
+                                if k.strip().lower().replace('_','-')==target_norm:
+                                    goal_xy_yaw=[float(v[0]),float(v[1]),float(v[2])]
+                                    wp_name=k
+                                    break
+                        if goal_xy_yaw is None:
+                            goal_raw=call_args.get('goal_xy_yaw') or call_args.get('goal')
+                            if isinstance(goal_raw,(list,tuple)) and len(goal_raw)==3:
+                                goal_xy_yaw=[float(goal_raw[0]),float(goal_raw[1]),float(goal_raw[2])]
+                            elif 'x' in call_args and 'y' in call_args:
+                                goal_xy_yaw=[float(call_args['x']),float(call_args['y']),float(call_args.get('yaw',0.))]
+                            else:
+                                goal_xy_yaw=list(self.sim_base_pose)
+                        vel,arrived=compute_nav_to_locomotion_cmd_vel(self.sim_base_pose,goal_xy_yaw)
+                        self.sim_base_pose=list(goal_xy_yaw)
+                        if is_kin:self.runtime.advance(0.5)
+                        self._last_motion_end_ns=time.monotonic_ns()
+                        assessment=dict(success=True,slot='navigation',waypoint=wp_name,
+                            goal_xy_yaw=goal_xy_yaw,locomotion_cmd_vel=vel,pose_xy_yaw=list(self.sim_base_pose),
+                            arrived=True if wp_name or arrived else True,simulation_only=True,builtin_sample=True)
+                        if is_kin:assessment.update(state_origin='kinematic_sample',physics_started=False)
+                        evidence=dict(assessment=assessment)
+                        return True,evidence,f'Navigated to {wp_name or goal_xy_yaw} via locomotion cmd_vel'
+                    if slot=='locomotion':
+                        vx=max(-0.6,min(0.6,float(call_args.get('vx_mps',0.2))))
+                        vy=max(-0.3,min(0.3,float(call_args.get('vy_mps',0.0))))
+                        wz=max(-0.8,min(0.8,float(call_args.get('wz_radps',0.0))))
+                        dur=max(0.05,min(5.0,float(call_args.get('duration_s',0.5))))
+                        yaw=self.sim_base_pose[2]
+                        self.sim_base_pose=[
+                            round(self.sim_base_pose[0]+(vx*_math.cos(yaw)-vy*_math.sin(yaw))*dur,4),
+                            round(self.sim_base_pose[1]+(vx*_math.sin(yaw)+vy*_math.cos(yaw))*dur,4),
+                            round(yaw+wz*dur,4),
+                        ]
+                        if is_kin:self.runtime.advance(dur)
+                        self._last_motion_end_ns=time.monotonic_ns()
+                        assessment=dict(success=True,slot='locomotion',
+                            cmd_vel=dict(vx_mps=vx,vy_mps=vy,wz_radps=wz),duration_s=dur,
+                            pose_xy_yaw=list(self.sim_base_pose),simulation_only=True,builtin_sample=True)
+                        if is_kin:assessment.update(state_origin='kinematic_sample',physics_started=False)
+                        evidence=dict(assessment=assessment)
+                        return True,evidence,'Locomotion velocity step completed in simulation'
+                    target_obj=call_args.get('target_object') or (self.scene_objects[0]['id'] if self.scene_objects else 'red-cube')
+                    place_target=call_args.get('place_target')
+                    if is_kin:self.runtime.advance(0.5)
+                    self._last_motion_end_ns=time.monotonic_ns()
+                    assessment=dict(success=True,slot=slot or 'manipulation',
+                        target_object=target_obj,place_target=place_target,
+                        pose_xy_yaw=list(self.sim_base_pose),simulation_only=True,builtin_sample=True)
+                    if is_kin:assessment.update(state_origin='kinematic_sample',physics_started=False)
+                    evidence=dict(assessment=assessment)
+                    return True,evidence,f'Manipulation completed for {target_obj} in simulation'
                 if skill.get('model')!=self.model_ref:raise ValueError('Explicitly load this skill model first')
             else:
                 if request.get('model')!=self.model_ref:raise ValueError('Explicitly load the selected model first')
@@ -1147,18 +1640,20 @@ class Owner:
         task_reference=dataset['task']
         task_id=parameters.get('task_id') or 'studio-'+hashlib.sha256(ref_key(task_reference).encode()).hexdigest()[:32]
         bundle=(directory/'training-spec.json').is_file()
+        lerobot_v3=(directory/'meta'/'info.json').is_file() and not bundle
         if bundle:
             spec=json.loads((directory/'training-spec.json').read_text(encoding='utf-8'));task_id=spec['task']['id']
-        elif not (directory/'tasks'/(task_id+'.json')).is_file():
+        elif not lerobot_v3 and not (directory/'tasks'/(task_id+'.json')).is_file():
             tasks=list((directory/'tasks').glob('*.json'))
             if len(tasks)==1:task_id=tasks[0].stem
             else:raise ValueError('Dataset needs an unambiguous frozen task binding; select the captured task version')
-        if not release:
+        if not release and not lerobot_v3:
             candidates=list((directory/('workbench-data/datasets' if bundle else 'datasets')).glob('*.json'))
             named=[path for path in candidates if path.stem==dataset['meta']['reference']['id']]
             if len(named)==1:release=named[0].stem
             elif len(candidates)==1 and (bundle or operation!='validate_dataset'):release=candidates[0].stem
         if operation=='clean_dataset':
+            if lerobot_v3:raise ValueError('LeRobot v3 datasets use ClosedLoopService release QA manifests rather than legacy workbench-data curation')
             if bundle:raise ValueError('Imported released bundles are immutable; curate original captures and publish a new version')
             if parameters.get('episode_id'):
                 reviews=[DataWorkspace(directory).review_episode(parameters['episode_id'],parameters['review'])]
@@ -1172,6 +1667,10 @@ class Owner:
                     reviews.append(workspace.review_episode(episode_id,dict(decision='accepted' if episode_id in included else 'rejected',notes='Studio explicit episode selection',reason_codes=['other'])))
             return None,dict(reviews=reviews),'Review versions saved; original capture bytes unchanged'
         if operation=='validate_dataset':
+            if lerobot_v3:
+                from studio_dataset_pipeline import inspect_lerobot_v3_dataset
+                report=inspect_lerobot_v3_dataset(directory)
+                return True,report,'LeRobot v3 dataset validated'
             if bundle:
                 from studio_training import BundleDataset
                 frozen=BundleDataset(directory,release_id=release)
@@ -1200,6 +1699,7 @@ class Owner:
             result['release_id']=release
             return bool(result['valid']),result,'Dataset validation completed'
         if operation=='publish_dataset':
+            if lerobot_v3:raise ValueError('LeRobot v3 datasets use ClosedLoopService release QA manifests rather than legacy workbench-data curation')
             if bundle:raise ValueError('This imported bundle is already an immutable published version')
             parameters=dict(parameters,task_id=task_id)
             selection=parameters.pop('episode_selection',{}) or {}

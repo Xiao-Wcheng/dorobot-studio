@@ -28,6 +28,7 @@ import inspect
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import sysconfig
@@ -46,7 +47,19 @@ SOC_TIER_STATUS: MappingProxyType[str, MappingProxyType[str, Any]] = MappingProx
         "Ascend910B": MappingProxyType({"enabled": False, "status": "NOT_ONLINE", "evidence": "NOT_ONLINE"}),
     }
 )
+COMPUTE_TIER_EXPORT_SPEC: MappingProxyType[str, MappingProxyType[str, Any]] = MappingProxyType(
+    {
+        "cloud_910b": MappingProxyType({"enabled": False, "soc": "Ascend910B", "artifact": None, "status": "NOT_ONLINE"}),
+        "edge_5090": MappingProxyType({"enabled": True, "soc": "RTX5090", "artifact": "onnx_fp32_trt_fp16_ready", "status": "edge_gpu_ready"}),
+        "edge_310p": MappingProxyType({"enabled": True, "soc": "Ascend310P3", "artifact": "cann_om", "status": "edge_npu_target"}),
+        "dora_pai": MappingProxyType({"enabled": True, "soc": "Ascend310B1", "artifact": "cann_om", "status": "edge_npu_target"}),
+        "edge_20t": MappingProxyType({"enabled": True, "soc": "Ascend310B1", "artifact": "cann_om", "status": "board_preview"}),
+    }
+)
 ROOT = Path(__file__).resolve().parents[2]
+
+
+CANONICAL_CKPT_FILES = ("model.safetensors", "config.json", "act-contract.json")
 
 
 def sha256_file(path: Path) -> str:
@@ -54,6 +67,31 @@ def sha256_file(path: Path) -> str:
     with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
+    return h.hexdigest()
+
+
+def compute_checkpoint_sha256(checkpoint_dir: Path) -> str:
+    """Compute a deterministic 64-hex SHA-256 over all canonical checkpoint artifacts."""
+    raw_dir = Path(checkpoint_dir)
+    if raw_dir.is_symlink() or not raw_dir.is_dir():
+        raise RuntimeError(f"Checkpoint directory must be a regular non-symlink directory: {raw_dir}")
+    root = raw_dir.resolve(strict=True)
+    h = hashlib.sha256()
+
+    def _upd(raw: bytes) -> None:
+        h.update(struct.pack("<Q", len(raw)))
+        h.update(raw)
+
+    _upd(b"dorobot.training.checkpoint/v1")
+    for rel in sorted(CANONICAL_CKPT_FILES):
+        p = root / rel
+        if p.is_symlink() or not p.is_file():
+            raise RuntimeError(
+                f"Missing or non-regular canonical checkpoint file {rel!r} in {root}"
+            )
+        file_hash = sha256_file(p)
+        _upd(rel.encode("utf-8"))
+        _upd(file_hash.encode("ascii"))
     return h.hexdigest()
 
 
@@ -87,6 +125,127 @@ def build_atc_command(
         f"--precision_mode={precision_mode} "
         f"--soc_version={soc_version}"
     )
+
+
+def _load_real_robot_profile(profile_id: str | None) -> dict[str, Any] | None:
+    """Load an authoritative robot profile JSON from sibling `dorobot/` or the vendored SHA-pinned snapshot."""
+    if not isinstance(profile_id, str):
+        return None
+    stem = profile_id.strip().replace("-", "_")
+    if not stem or "/" in stem or "\\" in stem or ".." in stem or "\0" in stem:
+        return None
+    sibling = ROOT.parent / "dorobot" / "configs" / "robot_profiles" / f"{stem}.json"
+    if sibling.is_file():
+        data = json.loads(sibling.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    snapshot = Path(__file__).resolve().parent / "dorobot_profiles_snapshot.json"
+    if snapshot.is_file():
+        snap = json.loads(snapshot.read_text(encoding="utf-8"))
+        profiles = snap.get("profiles") if isinstance(snap, dict) else None
+        if isinstance(profiles, dict) and isinstance(profiles.get(stem), dict):
+            return profiles[stem]
+    return None
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def build_tier_export_plan(
+    tier: str,
+    onnx_path: str | Path,
+    output_prefix: str | Path,
+    io_bindings: list[dict[str, Any]],
+    *,
+    provenance: str = "sim",
+    target_env: str = "sim",
+    sim_to_real_signed_off: bool = False,
+    sign_off_record: dict[str, Any] | None = None,
+    expected_checkpoint_sha256: str | None = None,
+    expected_release_sha256: str | None = None,
+    precision_mode: str = "allow_fp32_to_fp16",
+) -> dict[str, Any]:
+    """Build a gated 4-tier export plan matching Studio's ClosedLoop ComputeTier contract."""
+    if type(sim_to_real_signed_off) is not bool:
+        raise ValueError(
+            f"sim_to_real_signed_off must be a strict bool, got {type(sim_to_real_signed_off).__name__}: {sim_to_real_signed_off!r}"
+        )
+    key = str(tier).strip()
+    spec = COMPUTE_TIER_EXPORT_SPEC.get(key)
+    if spec is None:
+        raise ValueError(f"Unknown compute tier={tier!r}")
+    if not spec["enabled"]:
+        raise ValueError(
+            f"Compute tier {key!r} is disabled ({spec['status']}); "
+            "refusing export until provisioned online"
+        )
+    prov = str(provenance).strip().lower()
+    env = str(target_env).strip().lower()
+    if prov not in ("sim", "real"):
+        raise ValueError(f"Invalid provenance={provenance!r}; expected 'sim' or 'real'")
+    if env not in ("sim", "real"):
+        raise ValueError(f"Invalid target_env={target_env!r}; expected 'sim' or 'real'")
+    if prov == "sim" and env == "real" and sim_to_real_signed_off is not True:
+        raise ValueError(
+            f"C3 Sim->Real sign-off required before exporting SIM weights for REAL tier {key!r}"
+        )
+    soc = str(spec["soc"])
+    if prov == "sim" and env == "real" and sign_off_record is None:
+        raise ValueError(
+            f"C3 Sim->Real sign-off record required (bound to tier={key!r}, soc={soc!r}, release_sha256, checkpoint_sha256)"
+        )
+    if sign_off_record is not None:
+        if not isinstance(sign_off_record, dict):
+            raise ValueError("sign_off_record must be a JSON object")
+        for sha_field in ("release_sha256", "checkpoint_sha256"):
+            if not _is_sha256_hex(sign_off_record.get(sha_field)):
+                raise ValueError(f"sign_off_record.{sha_field} must be 64 lowercase hex characters")
+        if "artifact_sha256" in sign_off_record and sign_off_record["artifact_sha256"] not in (None, ""):
+            if not _is_sha256_hex(sign_off_record["artifact_sha256"]):
+                raise ValueError("sign_off_record.artifact_sha256 must be 64 lowercase hex characters")
+        for text_field in ("signer", "evidence_note"):
+            val = sign_off_record.get(text_field)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"sign_off_record.{text_field} must be a non-empty string")
+        rec_tier = str(sign_off_record.get("tier") or "").strip()
+        if rec_tier != key:
+            raise ValueError(
+                f"sign_off_record.tier ({rec_tier!r}) does not match export tier {key!r}"
+            )
+        rec_soc = str(sign_off_record.get("target_soc") or "").strip()
+        if rec_soc != soc:
+            raise ValueError(
+                f"sign_off_record.target_soc ({rec_soc!r}) does not match tier SoC {soc!r}"
+            )
+        if expected_checkpoint_sha256 is not None and sign_off_record["checkpoint_sha256"] != expected_checkpoint_sha256:
+            raise ValueError(
+                f"sign_off_record.checkpoint_sha256 does not match checkpoint ({expected_checkpoint_sha256})"
+            )
+        if expected_release_sha256 is not None and sign_off_record["release_sha256"] != expected_release_sha256:
+            raise ValueError(
+                f"sign_off_record.release_sha256 does not match release ({expected_release_sha256})"
+            )
+    artifact = str(spec["artifact"])
+    atc_command = None
+    if artifact == "cann_om":
+        atc_command = build_atc_command(
+            onnx_path, output_prefix, soc, io_bindings, precision_mode=precision_mode
+        )
+    plan = {
+        "tier": key,
+        "soc": soc,
+        "artifact": artifact,
+        "artifact_stage": "atc_script_wait_device" if artifact == "cann_om" else "onnx_pc_real",
+        "status": str(spec["status"]),
+        "provenance": prov,
+        "target_env": env,
+        "sim_to_real_signed_off": sim_to_real_signed_off,
+        "runtime": "onnxruntime_tensorrt_fp16" if artifact == "onnx_fp32_trt_fp16_ready" else "cann_acl_om",
+        "atc_command": atc_command,
+    }
+    if sign_off_record is not None:
+        plan["sign_off_record"] = dict(sign_off_record)
+    return plan
 
 
 def _load_checkpoint_stats(ckpt: Path) -> dict[str, Any] | None:
@@ -133,6 +292,8 @@ def _derive_profile_and_bindings(
     if contract:
         if isinstance(contract.get("task"), dict) and isinstance(contract["task"].get("robot_contract"), dict):
             rc = contract["task"]["robot_contract"]
+        elif isinstance(contract.get("robot_contract"), dict):
+            rc = contract["robot_contract"]
         elif isinstance(contract.get("robot"), dict):
             rc = contract["robot"]
         if isinstance(contract.get("model_contract"), dict):
@@ -140,34 +301,82 @@ def _derive_profile_and_bindings(
         elif isinstance(contract.get("model"), dict):
             mc = contract["model"]
 
+    control_mode = "joint_position"
+    control_topic = "g1/arm_commands"
     if rc is not None:
-        cameras = list(rc.get("camera_channels") or [f"cam{i + 1}" for i in range(len(visual_keys))])
-        cameras = cameras[: len(visual_keys)] if visual_keys else cameras
-        action_names = list(rc.get("action_names") or [])
-        action_units = list(rc.get("action_units") or ["rad"] * len(action_names))
         robot_type = str(rc.get("profile_id", "g1_23dof")).replace("-", "_")
-        ctrl_lookup = {
-            str(c["name"]): (float(c["lower"]), float(c["upper"]))
-            for c in mc.get("controller", [])
-        }
-        grip_lo, grip_hi = mc.get("aperture", {}).get("width_bounds_m", [0.0, 0.080045])
-        joint_margin_rad = 0.05
-        grip_margin_m = 0.01
-        lowers, uppers, deltas = [], [], []
-        for name, unit in zip(action_names, action_units, strict=True):
-            if name in ctrl_lookup:
-                lo, hi = ctrl_lookup[name]
-                lowers.append(round(lo - joint_margin_rad, 6))
-                uppers.append(round(hi + joint_margin_rad, 6))
-                deltas.append(0.30 if "wrist" in name else 0.25)
-            elif "gripper" in name or unit == "m":
-                lowers.append(round(float(grip_lo) - grip_margin_m, 6))
-                uppers.append(round(float(grip_hi) + grip_margin_m, 6))
-                deltas.append(0.09)
-            else:
-                lowers.append(-3.1416)
-                uppers.append(3.1416)
-                deltas.append(0.25)
+        real_prof = _load_real_robot_profile(robot_type)
+        action_names = list(rc.get("action_names") or [])
+        n_act = len(action_names)
+        prof_match = (
+            real_prof
+            if isinstance(real_prof, dict)
+            and (
+                not action_names
+                or list(real_prof.get("joint_names") or []) == action_names
+            )
+            else None
+        )
+        if not action_names and prof_match is not None:
+            action_names = list(prof_match.get("joint_names") or [])
+            n_act = len(action_names)
+        raw_rc_cams = rc.get("camera_channels")
+        raw_prof_cams = prof_match.get("required_cameras") if prof_match else None
+        cameras = list(
+            raw_rc_cams
+            or raw_prof_cams
+            or [f"cam{i + 1}" for i in range(len(visual_keys))]
+        )
+        cameras = cameras[: len(visual_keys)] if visual_keys else cameras
+        action_units = list(
+            rc.get("units")
+            or rc.get("action_units")
+            or (prof_match.get("units") if prof_match else None)
+            or ["rad"] * n_act
+        )
+        if isinstance(rc.get("control_mode"), str) and rc["control_mode"].strip():
+            control_mode = rc["control_mode"].strip()
+        elif prof_match and isinstance(prof_match.get("control_mode"), str):
+            control_mode = prof_match["control_mode"].strip()
+        if isinstance(rc.get("control_topic"), str) and rc["control_topic"].strip():
+            control_topic = rc["control_topic"].strip()
+        elif prof_match and isinstance(prof_match.get("control_topic"), str):
+            control_topic = prof_match["control_topic"].strip()
+
+        def _exact_vec(key_name: str) -> list[float] | None:
+            for src in (rc, prof_match):
+                if isinstance(src, dict) and isinstance(src.get(key_name), list) and len(src[key_name]) == n_act:
+                    return [float(x) for x in src[key_name]]
+            return None
+
+        exact_lo = _exact_vec("action_lower")
+        exact_hi = _exact_vec("action_upper")
+        exact_md = _exact_vec("max_delta_per_step")
+        if exact_lo is not None and exact_hi is not None and exact_md is not None:
+            lowers, uppers, deltas = exact_lo, exact_hi, exact_md
+        else:
+            ctrl_lookup = {
+                str(c["name"]): (float(c["lower"]), float(c["upper"]))
+                for c in mc.get("controller", [])
+            }
+            grip_lo, grip_hi = mc.get("aperture", {}).get("width_bounds_m", [0.0, 0.080045])
+            joint_margin_rad = 0.05
+            grip_margin_m = 0.01
+            lowers, uppers, deltas = [], [], []
+            for name, unit in zip(action_names, action_units, strict=True):
+                if name in ctrl_lookup:
+                    lo, hi = ctrl_lookup[name]
+                    lowers.append(round(lo - joint_margin_rad, 6))
+                    uppers.append(round(hi + joint_margin_rad, 6))
+                    deltas.append(0.30 if "wrist" in name else 0.25)
+                elif "gripper" in name or unit == "m":
+                    lowers.append(round(float(grip_lo) - grip_margin_m, 6))
+                    uppers.append(round(float(grip_hi) + grip_margin_m, 6))
+                    deltas.append(0.09)
+                else:
+                    lowers.append(-3.1416)
+                    uppers.append(3.1416)
+                    deltas.append(0.25)
     else:
         action_dim = int(cfg_json.get("output_features", {}).get("action", {}).get("shape", [12])[0])
         cameras = ["head", "left_wrist", "right_wrist"][: len(visual_keys)]
@@ -196,8 +405,8 @@ def _derive_profile_and_bindings(
         "robot_type": robot_type,
         "description": f"Exported from Studio policy {ckpt.name}",
         "profile_status": "sim_verified_hardware_unverified",
-        "control_mode": "joint_position",
-        "control_topic": "g1/arm_commands",
+        "control_mode": control_mode,
+        "control_topic": control_topic,
         "required_cameras": cameras,
         "state_dim": len(action_names),
         "action_dim": len(action_names),
@@ -232,6 +441,16 @@ def _derive_profile_and_bindings(
     if state_key:
         shape = [1, *[int(d) for d in input_features[state_key]["shape"]]]
         io_bindings.append({"name": state_key, "source": "robot_state", "shape": shape, "dtype": "float32"})
+    if "observation.environment_state" in input_features:
+        env_shape = [1, *[int(d) for d in input_features["observation.environment_state"]["shape"]]]
+        io_bindings.append(
+            {
+                "name": "observation.environment_state",
+                "source": "environment_state",
+                "shape": env_shape,
+                "dtype": "float32",
+            }
+        )
     if policy_type == "diffusion":
         io_bindings.append(
             {"name": "noise", "source": "noise", "shape": [1, chunk_size, len(action_names)], "dtype": "float32"}
@@ -258,7 +477,9 @@ def _write_atc_script(
     onnx_name: str,
     io_bindings: list[dict[str, Any]],
     soc_versions: tuple[str, ...],
-) -> tuple[Path, dict[str, str]]:
+) -> tuple[Path | None, dict[str, str]]:
+    if not soc_versions:
+        return None, {}
     atc_commands: dict[str, str] = {}
     atc_lines = [
         "#!/usr/bin/env bash",
@@ -402,7 +623,7 @@ def _export_smolvlm_vision_in_process(
         "runtime_backend": "openai_vlm",
         "board_runtime_backend": "ascend_vlm",
         "target_device": "cpu",
-        "target_soc": soc_versions[0],
+        "target_soc": soc_versions[0] if soc_versions else "RTX5090",
         "supported_socs": list(soc_versions),
         "quantization": "FP16",
         "weights_path": onnx_path.name,
@@ -446,7 +667,8 @@ def _export_smolvlm_vision_in_process(
         "opset": int(opset),
         "profile_path": str(profile_path),
         "manifest_path": str(manifest_path),
-        "atc_script_path": str(atc_script_path),
+        "io_bindings": io_bindings,
+        "atc_script_path": str(atc_script_path) if atc_script_path is not None else None,
         "atc_commands": atc_commands,
         "parity": parity,
         "passed": bool(parity["passed"]),
@@ -865,7 +1087,7 @@ def _export_in_process(
         "runtime_backend": "onnxruntime",
         "board_runtime_backend": "ascend_om_policy",
         "target_device": "cpu",
-        "target_soc": soc_versions[0],
+        "target_soc": soc_versions[0] if soc_versions else "RTX5090",
         "supported_socs": list(soc_versions),
         "quantization": "FP16",
         "weights_path": onnx_path.name,
@@ -915,7 +1137,8 @@ def _export_in_process(
         "opset": int(opset),
         "profile_path": str(profile_path),
         "manifest_path": str(manifest_path),
-        "atc_script_path": str(atc_script_path),
+        "io_bindings": io_bindings,
+        "atc_script_path": str(atc_script_path) if atc_script_path is not None else None,
         "atc_commands": atc_commands,
         "parity": parity,
         "passed": bool(parity["passed"]),
@@ -998,7 +1221,7 @@ def export_studio_policy_to_edge_onnx(
         site_dirs.append(existing_pp)
     env["PYTHONPATH"] = os.pathsep.join(site_dirs)
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
-    soc_arg = "both" if len(soc_versions) > 1 else soc_versions[0]
+    soc_arg = "none" if not soc_versions else ("both" if len(soc_versions) > 1 else soc_versions[0])
     extra_with = ["--with", "diffusers"] if needs_diffusers else []
     cmd = [
         uv,
@@ -1041,11 +1264,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", required=True, help="Output directory for ONNX, manifest & ATC script")
     parser.add_argument("--model-id", default=None)
     parser.add_argument("--opset", type=int, default=14)
-    parser.add_argument("--soc-version", choices=("Ascend310B1", "Ascend310P3", "both"), default="both")
+    parser.add_argument("--soc-version", choices=("Ascend310B1", "Ascend310P3", "both", "none"), default="both")
     parser.add_argument("--atol", type=float, default=1e-3)
     args = parser.parse_args(argv)
 
-    socs = SUPPORTED_SOCS if args.soc_version == "both" else (args.soc_version,)
+    socs = () if args.soc_version == "none" else (SUPPORTED_SOCS if args.soc_version == "both" else (args.soc_version,))
     summary = export_studio_policy_to_edge_onnx(
         args.checkpoint_dir,
         args.out_dir,

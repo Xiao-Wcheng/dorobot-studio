@@ -168,5 +168,99 @@ class AgentMeasuredFailure(unittest.TestCase):
             with self.assertRaises(RuntimeError) as caught:execute_agent_operation(owner,context)
         self.assertIs(caught.exception,error);old.assert_not_called();owner.execute.assert_not_called()
 
+    def test_endpoint_reply_enforces_gate_c_vlm_env_and_https(self):
+        from studio_agent import endpoint_reply
+        with self.assertRaisesRegex(ValueError, 'HTTPS'):
+            endpoint_reply({'endpoint': 'http://remote.example.com/v1', 'model': 'm', 'parameters': {}}, [])
+        with self.assertRaisesRegex(ValueError, 'DOROBOT_VLM_'):
+            endpoint_reply({'endpoint': 'http://127.0.0.1:8000/v1', 'model': 'm', 'parameters': {'api_key_env': 'AWS_SECRET_ACCESS_KEY'}}, [])
+        fake_response = unittest.mock.MagicMock()
+        fake_response.__enter__.return_value = fake_response
+        fake_response.read.return_value = b'{"choices":[{"message":{"role":"assistant","content":"ok"}}]}'
+        fake_opener = unittest.mock.MagicMock()
+        fake_opener.open.return_value = fake_response
+        with patch.dict('os.environ', {'DOROBOT_VLM_KEY': 'secret'}, clear=False), \
+             patch('urllib.request.build_opener', return_value=fake_opener):
+            msg = endpoint_reply({'endpoint': 'https://vlm.example.com/v1', 'model': 'm', 'parameters': {'api_key_env': 'DOROBOT_VLM_KEY'}}, [{'role': 'user', 'content': 'hi'}])
+        self.assertEqual(msg['content'], 'ok')
+        req = fake_opener.open.call_args[0][0]
+        self.assertEqual(req.get_header('Authorization'), 'Bearer secret')
+
+    def test_endpoint_reply_rejects_redirect_without_forwarding_credentials(self):
+        import http.server, threading, urllib.error
+        from studio_agent import endpoint_reply
+
+        target_hits = []
+
+        class TargetHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                target_hits.append(self.headers.get('Authorization'))
+                self.send_response(200)
+                self.end_headers()
+            def log_message(self, format, *args):
+                pass
+
+        target_srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), TargetHandler)
+        target_port = target_srv.server_address[1]
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.send_response(302)
+                self.send_header('Location', f'http://127.0.0.1:{target_port}/v1/chat/completions')
+                self.end_headers()
+            def log_message(self, format, *args):
+                pass
+
+        redir_srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), RedirectHandler)
+        redir_port = redir_srv.server_address[1]
+        t1 = threading.Thread(target=target_srv.serve_forever, daemon=True)
+        t2 = threading.Thread(target=redir_srv.serve_forever, daemon=True)
+        t1.start(); t2.start()
+        try:
+            with patch.dict('os.environ', {'DOROBOT_VLM_KEY': 'dummy-token'}, clear=False):
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    endpoint_reply(
+                        {'endpoint': f'http://127.0.0.1:{redir_port}/v1', 'model': 'm', 'parameters': {'api_key_env': 'DOROBOT_VLM_KEY'}},
+                        [{'role': 'user', 'content': 'hi'}],
+                    )
+            self.assertEqual(ctx.exception.code, 302)
+            self.assertEqual(target_hits, [])
+        finally:
+            redir_srv.shutdown(); target_srv.shutdown()
+            redir_srv.server_close(); target_srv.server_close()
+
+    def test_profile_capability_gate_blocks_handless_manipulation(self):
+        from studio_agent import check_profile_capability_gate
+        for allowed_profile in ('unitree_g1_23dof_dex1', 'rebot_b601_rs', 'dora_max'):
+            self.assertEqual(
+                check_profile_capability_gate(allowed_profile, [{'simulation_stub': False, 'action_kind': 'grasp_cube'}]),
+                [],
+            )
+        issues = check_profile_capability_gate(
+            'agibot_a3_vlm_nav',
+            [{'simulation_stub': False, 'action_kind': 'grasp_cube'}],
+        )
+        self.assertEqual(len(issues), 1)
+        self.assertIn('agibot_a3_vlm_nav', issues[0])
+        self.assertEqual(
+            check_profile_capability_gate(
+                'agibot_a3',
+                [
+                    {'simulation_stub': True, 'action_kind': 'navigation_stub'},
+                    {'simulation_stub': False, 'action_kind': 'vlm_readonly'},
+                ],
+            ),
+            [],
+        )
+        doc_issues = orchestration_issues(
+            {
+                'profile_id': 'agibot_a3_vlm_nav',
+                'steps': [{'simulation_stub': False, 'action_kind': 'grasp_cube'}],
+                'parameters': {'timeout_sim_s': 30, 'cancel_propagates': True},
+            },
+            {},
+        )
+        self.assertTrue(any('agibot_a3_vlm_nav' in msg for msg in doc_issues))
+
 
 if __name__=='__main__':unittest.main()

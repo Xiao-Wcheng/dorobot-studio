@@ -49,13 +49,16 @@ def dora_dependencies():
     if missing:return dict(dora=False,error='Missing optional orchestration dependencies: '+', '.join(missing)+'. Run the documented setup --orchestration first.')
     mise=shutil.which('mise')
     if not mise:return dict(dora=False,error='mise is unavailable; activate the installed development environment')
-    try:
-        result=subprocess.run([mise,'where','github:dora-rs/dora[matching=dora-cli-]@1.0.1'],capture_output=True,text=True,timeout=5,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
-        path=Path(result.stdout.strip())/('dora.exe' if os.name=='nt' else 'dora')
-        if result.returncode or not path.is_file():raise ValueError('Dora CLI 1.0.1 is not installed in mise')
-        return dict(dora=True,cli=str(path))
-    except (OSError,ValueError,subprocess.TimeoutExpired):return dict(dora=False,error='Dora CLI 1.0.1 is unavailable in mise; install it through the documented environment setup')
+    for version in ('1.1.0', '1.0.1'):
+        try:
+            result=subprocess.run([mise,'where',f'github:dora-rs/dora[matching=dora-cli-]@{version}'],capture_output=True,text=True,timeout=5,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
+            path=Path(result.stdout.strip())/('dora.exe' if os.name=='nt' else 'dora')
+            if not result.returncode and path.is_file():
+                return dict(dora=True,cli=str(path),version=version)
+        except (OSError,ValueError,subprocess.TimeoutExpired):
+            continue
+    return dict(dora=False,error='Dora CLI 1.1.0 (or 1.0.1 fallback) is unavailable in mise; install it through the documented environment setup')
 
 
 class Orchestrator:
