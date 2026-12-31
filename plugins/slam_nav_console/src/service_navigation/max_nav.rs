@@ -14,6 +14,7 @@ struct Request {
 #[derive(Default)]
 pub(crate) struct MaxUi {
     pub(crate) field: bool,
+    pub(crate) mapping_active: bool,
     request: Option<Request>,
     stop: Task<()>,
     displayed_ticket: Option<String>,
@@ -63,6 +64,14 @@ impl MaxUi {
 impl ServiceNavigation {
     fn max_status(&self) -> Option<&service::MaxNav> {
         self.service.status.as_ref()?.max_nav.as_ref()
+    }
+
+    pub(crate) fn cancel_max_on_estop(&mut self, cx: &mut Cx) {
+        if let Some(request) = &self.max_ui.request {
+            request.canceled.store(true, Ordering::Release);
+        }
+        self.max_ui.displayed_ticket = None;
+        self.clear_confirmation(cx);
     }
 
     pub(super) fn max_active(&self) -> bool {
@@ -127,6 +136,7 @@ impl ServiceNavigation {
             && (source == "replay"
                 || (source == "live"
                     && self.max_ui.field
+                    && !self.max_ui.mapping_active
                     && status.available
                     && status.can_prepare))
     }
@@ -232,6 +242,11 @@ impl ServiceNavigation {
             }
         } else if !replay && !authorized {
             tr("Field control not enabled.", "未启用实车控制。")
+        } else if !replay && self.max_ui.mapping_active {
+            tr(
+                "Stop local mapping before preparing Max navigation.",
+                "请先停止本地建图，再准备实车导航。",
+            )
         } else if !reason.is_empty()
             && info.is_some_and(|m| !m.state.is_empty() && m.state != "idle")
         {

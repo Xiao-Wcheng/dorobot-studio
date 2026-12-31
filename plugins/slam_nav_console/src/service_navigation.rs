@@ -2570,6 +2570,28 @@ mod tests {
     }
 
     #[test]
+    fn max_prepare_is_disabled_while_local_mapping_is_active() {
+        let api = Api::new("http://127.0.0.1:1").unwrap();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let mut page = max_page(&mut cx, &api, "live");
+        let root = page.root.clone();
+        page.max_ui.field = true;
+        page.max_ui.mapping_active = false;
+        page.refresh_controls(&mut cx, Instant::now());
+        assert!(page.max_route_ready(Instant::now(), "live"));
+
+        page.max_ui.mapping_active = true;
+        page.refresh_controls(&mut cx, Instant::now());
+        assert!(!page.max_route_ready(Instant::now(), "live"));
+        assert!(!root.widget(&cx, ids!(max_live)).visible());
+
+        let mut replay_page = max_page(&mut cx, &api, "replay");
+        replay_page.max_ui.mapping_active = true;
+        assert!(replay_page.max_route_ready(Instant::now(), "replay"));
+    }
+
+    #[test]
     fn max_drive_needs_current_owned_ticket_and_stop_survives_loss_of_status() {
         let api = Api::new("http://127.0.0.1:1").unwrap();
         let mut cx = Cx::new(Box::new(|_, _| {}));

@@ -376,6 +376,8 @@ impl Console {
         mapping.offline = local_nav.is_some() && service_navigation.local_session.is_none();
         let mut maps = MapsPage::new(cx, root.widget(cx, ids!(maps_page)));
         maps.read_only = local_nav.is_some();
+        let mut service_tasks = ServiceTasks::new(root.widget(cx, ids!(service_tasks)));
+        service_tasks.show_tasks_button = local_nav.is_none();
         let settings_page = root.widget(cx, ids!(settings_page));
         let settings_links = root.widget(cx, ids!(settings_links));
         Self {
@@ -386,7 +388,7 @@ impl Console {
             monitor: MonitorPage::new(cx, root.widget(cx, ids!(native_monitor))),
             plugins: PluginsPage::new(root.widget(cx, ids!(native_plugins))),
             service_monitor: ServiceMonitor::new(root.widget(cx, ids!(service_monitor))),
-            service_tasks: ServiceTasks::new(root.widget(cx, ids!(service_tasks))),
+            service_tasks,
             service_plugins: ServicePlugins::new(root.widget(cx, ids!(service_plugins))),
             service_navigation,
             nav,
@@ -408,6 +410,14 @@ impl Console {
             nav_plan: Arc::default(),
             reflected_connection: None,
             themed: None,
+        }
+    }
+
+    fn tasks_api(&self) -> Option<&nav_service::Api> {
+        match &self.local_nav {
+            Some(Ok(local)) => Some(local),
+            Some(Err(_)) => None,
+            None => self.nav.api.as_ref(),
         }
     }
 
@@ -697,7 +707,13 @@ impl PluginPanel for Console {
         let light = frame::light_mode();
         self.theme(cx, light);
         let mut api = self.nav.api.as_ref();
-        self.service_tasks.sync(cx, api);
+        let tasks_api = match &self.local_nav {
+            Some(Ok(local)) => Some(local),
+            Some(Err(_)) => None,
+            None => self.nav.api.as_ref(),
+        };
+        self.service_tasks.sync(cx, tasks_api);
+        self.service_navigation.max_ui.mapping_active = self.mapping.local_active();
         if let Some(local_nav) = &self.local_nav {
             let zh = context.language == Language::Chinese;
             update_label(
@@ -799,6 +815,16 @@ impl PluginPanel for Console {
                 }
             }
         }
+        let tasks_api = self.tasks_api().map(nav_service::Api::for_actions);
+        if tasks_api
+            .as_ref()
+            .is_some_and(|api| self.service_tasks.actions(cx, actions, api))
+        {
+            if tasks_api.as_ref().is_some_and(nav_service::Api::stopped) {
+                self.service_navigation.cancel_max_on_estop(cx);
+            }
+            return true;
+        }
         let api = if let Some(local_nav) = self
             .local_nav
             .as_ref()
@@ -807,14 +833,7 @@ impl PluginPanel for Console {
             let Ok(local) = local_nav else { return false };
             Some(local.for_actions())
         } else {
-            let api = self.nav.api.as_ref().map(nav_service::Api::for_actions);
-            if api
-                .as_ref()
-                .is_some_and(|api| self.service_tasks.actions(cx, actions, api))
-            {
-                return true;
-            }
-            api
+            self.nav.api.as_ref().map(nav_service::Api::for_actions)
         };
         let api = api.as_ref();
         match self.page {
@@ -910,5 +929,131 @@ impl PluginPanel for Console {
 
     fn on_disable(&mut self, cx: &mut Cx) {
         self.suspend(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dorobot_studio_core::api::mock::MockBackend;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    fn test_console(cx: &mut Cx, api: nav_service::Api, field: bool) -> Console {
+        let mut console = cx.with_vm(|vm| {
+            dorobot_studio_core::register_ui(vm);
+            dorobot_plugin_dviz::DvizPlugin.register(vm);
+            SlamNavConsolePlugin.register(vm);
+            Console::new(vm)
+        });
+        console.nav.detach();
+        console.local_nav = Some(Ok(api));
+        console.service_tasks.show_tasks_button = false;
+        console.service_navigation.local_session = Some("test-session".into());
+        console.service_navigation.max_ui.field = field;
+        console.show_page(cx, Page::Navigation);
+        console
+    }
+
+    fn verify_estop_in_mode(field: bool) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (estop_tx, estop_rx) = mpsc::channel();
+        let stop_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_flag = stop_server.clone();
+        let server = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !server_flag.load(std::sync::atomic::Ordering::Acquire)
+                && Instant::now() < until
+            {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut line = String::new();
+                        let mut read = BufReader::new(&mut socket);
+                        if read.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let req_line = line.trim().to_owned();
+                        loop {
+                            line.clear();
+                            if read.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                break;
+                            }
+                        }
+                        let body = if req_line.starts_with("GET /api/maps") {
+                            b"{\"maps\":[]}".as_slice()
+                        } else {
+                            b"{}".as_slice()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes());
+                        let _ = socket.write_all(body);
+                        if req_line == "POST /api/estop HTTP/1.1" {
+                            let _ = estop_tx.send(());
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let api = nav_service::Api::new(&format!("http://{addr}")).unwrap();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let mut console = test_console(&mut cx, api.clone(), field);
+        let mut backend = MockBackend::default();
+        let context = PanelContext {
+            backend: &backend,
+            language: Language::English,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: true,
+        };
+        console.sync(&mut cx, &context);
+
+        assert!(console.root.widget(&cx, ids!(service_tasks)).visible());
+        let estop_btn = console.root.button(&cx, ids!(service_estop));
+        assert!(!estop_btn.is_empty());
+        assert!(estop_btn.visible());
+        assert!(!console.root.widget(&cx, ids!(toggle_tasks)).visible());
+        assert!(!api.stopped());
+
+        let actions = cx.capture_actions(|cx| {
+            cx.widget_action(
+                estop_btn.widget_uid(),
+                ButtonAction::Pressed(KeyModifiers::default()),
+            )
+        });
+        assert!(console.handle_actions(&mut cx, &actions, &mut backend));
+        assert!(api.stopped());
+        estop_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("Expected POST /api/estop in local/field mode");
+
+        stop_server.store(true, std::sync::atomic::Ordering::Release);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn local_mode_exposes_estop_and_posts_to_local_service() {
+        verify_estop_in_mode(false);
+    }
+
+    #[test]
+    fn field_mode_exposes_estop_and_posts_to_local_service() {
+        verify_estop_in_mode(true);
     }
 }

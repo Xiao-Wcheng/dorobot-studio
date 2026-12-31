@@ -185,6 +185,10 @@ impl MappingPanel {
         }
     }
 
+    pub(crate) fn local_active(&self) -> bool {
+        self.local.runtime.active()
+    }
+
     pub(crate) fn suspend(&mut self, cx: &mut Cx) {
         // A confirmation is valid only while this panel remains in view.
         if self.local.runtime.configured() {
